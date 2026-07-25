@@ -1,0 +1,247 @@
+name: terraform
+
+# Plan on every pull request, apply only from main behind a protected GitHub
+# Environment. Credentials come from OIDC role assumption -- there are no
+# long-lived AWS access keys stored in this repository.
+
+on:
+  pull_request:
+    branches: [main]
+  push:
+    branches: [main]
+  workflow_dispatch:
+    inputs:
+      environment:
+        description: Environment to apply
+        required: true
+        type: choice
+        options: [staging, prod]
+
+permissions:
+  contents: read
+
+env:
+  TF_VERSION: "1.10.5"
+  TFLINT_VERSION: "v0.53.0"
+  AWS_REGION: eu-west-1
+
+jobs:
+  # -------------------------------------------------------------------------
+  # Static checks. Fast, need no credentials, and catch most review comments
+  # before a human writes them.
+  # -------------------------------------------------------------------------
+  static:
+    name: format, validate, lint
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: hashicorp/setup-terraform@v3
+        with:
+          terraform_version: ${{ env.TF_VERSION }}
+          terraform_wrapper: false
+
+      - name: terraform fmt
+        run: terraform fmt -check -recursive -diff
+
+      # -backend=false so validation needs no state access and therefore no
+      # credentials. Every directory is validated, not just the environments,
+      # so a module broken in isolation is caught here.
+      - name: terraform validate
+        run: |
+          set -euo pipefail
+          failed=0
+          for dir in bootstrap modules/* environments/*; do
+            [ -f "$dir/versions.tf" ] || continue
+            echo "::group::validate $dir"
+            if ! (cd "$dir" && terraform init -backend=false -input=false >/dev/null && terraform validate); then
+              failed=1
+            fi
+            echo "::endgroup::"
+          done
+          exit $failed
+
+      - uses: terraform-linters/setup-tflint@v4
+        with:
+          tflint_version: ${{ env.TFLINT_VERSION }}
+
+      - name: tflint
+        run: |
+          set -euo pipefail
+          tflint --init
+          tflint --recursive --config="$(pwd)/.tflint.hcl"
+
+  # -------------------------------------------------------------------------
+  # Security scanning. Non-blocking on findings by design: these tools produce
+  # false positives, and a gate that is routinely overridden stops being a
+  # gate. Results are uploaded to the Security tab where they can be triaged
+  # and dismissed with a reason.
+  # -------------------------------------------------------------------------
+  security:
+    name: security scan
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      security-events: write
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Trivy IaC scan
+        uses: aquasecurity/trivy-action@0.28.0
+        with:
+          scan-type: config
+          scan-ref: .
+          format: sarif
+          output: trivy.sarif
+          severity: HIGH,CRITICAL
+          exit-code: "0"
+
+      - name: Upload results
+        uses: github/codeql-action/upload-sarif@v3
+        if: always()
+        with:
+          sarif_file: trivy.sarif
+          category: trivy-iac
+
+  # -------------------------------------------------------------------------
+  # Plan. Runs against both environments so a change to a shared module shows
+  # its effect on production even when the pull request only mentions staging.
+  # -------------------------------------------------------------------------
+  plan:
+    name: plan (${{ matrix.environment }})
+    runs-on: ubuntu-latest
+    needs: static
+    permissions:
+      contents: read
+      id-token: write # required to request the OIDC token
+      pull-requests: write # to post the plan summary
+    strategy:
+      fail-fast: false
+      matrix:
+        environment: [staging, prod]
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ vars.AWS_PLAN_ROLE_ARN }}
+          aws-region: ${{ env.AWS_REGION }}
+          role-session-name: tf-plan-${{ matrix.environment }}-${{ github.run_id }}
+
+      - uses: hashicorp/setup-terraform@v3
+        with:
+          terraform_version: ${{ env.TF_VERSION }}
+          terraform_wrapper: false
+
+      - name: init
+        working-directory: environments/${{ matrix.environment }}
+        # -lockfile=readonly makes CI fail rather than silently updating
+        # .terraform.lock.hcl, so provider versions can only change through a
+        # reviewed commit.
+        run: terraform init -input=false -lockfile=readonly
+
+      - name: plan
+        id: plan
+        working-directory: environments/${{ matrix.environment }}
+        # -detailed-exitcode: 0 no changes, 2 changes, 1 error. Distinguishing
+        # "nothing to do" from "failed" is what makes the summary honest.
+        run: |
+          set +e
+          terraform plan -input=false -lock-timeout=5m -out=tfplan -detailed-exitcode
+          code=$?
+          set -e
+          echo "exitcode=$code" >> "$GITHUB_OUTPUT"
+          [ $code -eq 1 ] && exit 1
+          terraform show -no-color tfplan > plan.txt
+          exit 0
+
+      # The plan file can contain resource attributes that are sensitive in
+      # aggregate, so it is retained briefly and only for this repository.
+      - name: upload plan
+        uses: actions/upload-artifact@v4
+        with:
+          name: tfplan-${{ matrix.environment }}
+          path: |
+            environments/${{ matrix.environment }}/tfplan
+            environments/${{ matrix.environment }}/plan.txt
+          retention-days: 5
+
+      - name: summarise
+        working-directory: environments/${{ matrix.environment }}
+        run: |
+          {
+            echo "### Plan: ${{ matrix.environment }}"
+            case "${{ steps.plan.outputs.exitcode }}" in
+              0) echo "No changes." ;;
+              2) echo "Changes detected." ;;
+            esac
+            echo
+            echo '<details><summary>Plan output</summary>'
+            echo
+            echo '```terraform'
+            # Truncated: a full plan can exceed the 1 MiB step-summary limit.
+            head -c 60000 plan.txt
+            echo '```'
+            echo '</details>'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+  # -------------------------------------------------------------------------
+  # Apply. Gated on the GitHub Environment, whose protection rules (required
+  # reviewers, wait timer) are the approval mechanism. The AWS apply role's
+  # trust policy only accepts tokens carrying `environment:<name>`, so the gate
+  # cannot be bypassed by pushing a branch -- it is enforced by IAM, not just
+  # by workflow logic.
+  # -------------------------------------------------------------------------
+  apply:
+    name: apply (${{ github.event.inputs.environment || 'staging' }})
+    runs-on: ubuntu-latest
+    needs: [static, plan]
+    if: github.ref == 'refs/heads/main' && (github.event_name == 'push' || github.event_name == 'workflow_dispatch')
+    environment: ${{ github.event.inputs.environment || 'staging' }}
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ vars.AWS_APPLY_ROLE_ARN }}
+          aws-region: ${{ env.AWS_REGION }}
+          role-session-name: tf-apply-${{ github.run_id }}
+
+      - uses: hashicorp/setup-terraform@v3
+        with:
+          terraform_version: ${{ env.TF_VERSION }}
+          terraform_wrapper: false
+
+      - name: init
+        working-directory: environments/${{ github.event.inputs.environment || 'staging' }}
+        run: terraform init -input=false -lockfile=readonly
+
+      # Deliberately re-planning rather than applying the artifact from the plan
+      # job. A saved plan from a pull request may be hours old and was produced
+      # before other merges to main; applying it would apply a stale view of the
+      # world. The trade-off is that the applied plan is not byte-identical to
+      # the reviewed one, which is why the diff is printed again below.
+      - name: plan
+        working-directory: environments/${{ github.event.inputs.environment || 'staging' }}
+        run: terraform plan -input=false -lock-timeout=5m -out=tfplan
+
+      - name: apply
+        working-directory: environments/${{ github.event.inputs.environment || 'staging' }}
+        run: terraform apply -input=false -lock-timeout=5m -auto-approve tfplan
+
+      - name: outputs
+        working-directory: environments/${{ github.event.inputs.environment || 'staging' }}
+        # Plain `terraform output`, not -json: it renders any output marked
+        # sensitive as <sensitive> instead of printing it into a step summary
+        # that everyone with repository read access can see.
+        run: |
+          {
+            echo "### Applied: ${{ github.event.inputs.environment || 'staging' }}"
+            echo
+            echo '```'
+            terraform output
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"

@@ -1,0 +1,37 @@
+# Terraform
+**/.terraform/*
+*.tfstate
+*.tfstate.*
+*.tfstate.backup
+crash.log
+crash.*.log
+override.tf
+override.tf.json
+*_override.tf
+*_override.tf.json
+.terraformrc
+terraform.rc
+tfplan
+*.tfplan
+*.tfplan.binary
+
+# Lock files ARE committed on purpose (see README > Provider pinning).
+!.terraform.lock.hcl
+
+# Never commit real variable values: they carry account IDs, cert ARNs and
+# alert routing. Committed *.tfvars in this repo are non-secret examples only.
+*.auto.tfvars
+secrets.tfvars
+*.tfvars.local
+
+# Local tooling
+.tflint.d/
+.checkov.baseline
+report_*.json
+report_*.xml
+
+# OS / editor
+.DS_Store
+.idea/
+.vscode/
+*.swp

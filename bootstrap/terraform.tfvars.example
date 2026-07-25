@@ -1,0 +1,33 @@
+# Copy to terraform.tfvars and fill in for your account before applying.
+# This file is an example only and contains no secrets.
+
+aws_region     = "eu-west-1"
+aws_account_id = "111111111111" # REPLACE: the account bootstrap runs against
+
+# Must be globally unique. Including the account ID is the simplest way to
+# guarantee that without inventing a naming scheme.
+state_bucket_name = "merchant-platform-tfstate-111111111111" # REPLACE
+
+state_noncurrent_version_retention_days = 90
+
+# Roles (not users) allowed to administer the state KMS key.
+trusted_admin_principal_arns = [
+  # "arn:aws:iam::111111111111:role/PlatformAdmin",
+]
+
+# ---- GitHub Actions OIDC ----
+enable_github_oidc          = true
+create_github_oidc_provider = true
+github_repository           = "KabzaDJ/axis-consulting-assessment" # REPLACE
+github_apply_environments   = ["staging", "prod"]
+ci_managed_regions          = ["eu-west-1"]
+
+tags = {
+  Project     = "merchant-platform"
+  Environment = "shared"
+  Component   = "terraform-backend"
+  Owner       = "platform-engineering"
+  CostCentre  = "ENG-001"
+  ManagedBy   = "terraform"
+  Repository  = "KabzaDJ/axis-consulting-assessment"
+}
