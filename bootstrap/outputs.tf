@@ -33,6 +33,16 @@ output "ci_apply_role_arn" {
   value       = local.github_enabled ? aws_iam_role.apply[0].arn : null
 }
 
+output "console_mutation_guardrail_policy_arn" {
+  description = "IAM policy denying infrastructure mutation outside Terraform. Attach to human/SSO roles with console access."
+  value       = var.create_console_mutation_guardrail ? aws_iam_policy.deny_console_mutations[0].arn : null
+}
+
+output "console_mutation_scp_json" {
+  description = "The same guardrail rendered for use as an AWS Organizations Service Control Policy, which is the stronger enforcement point: an SCP binds every principal in the account including root, and cannot be detached from inside the account. Write to a file and attach to the workload OU: terraform output -raw console_mutation_scp_json > scp.json"
+  value       = data.aws_iam_policy_document.deny_console_mutations.json
+}
+
 output "backend_config_snippet" {
   description = "Ready-to-paste backend block for a new environment. Substitute the environment name for <env>."
   value       = <<-EOT

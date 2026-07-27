@@ -24,6 +24,23 @@ Restore the latest production snapshot into a staging instance, time it end to e
 verify data integrity, and write the procedure down. Then repeat it quarterly, ideally
 as an automated job that restores, runs a checksum query, and reports.
 
+### 1a. Request a Fargate vCPU service quota increase
+
+**Effort:** a support ticket, but with a lead time measured in days. **Why here:**
+the default On-Demand Fargate vCPU quota on a new AWS account can be lower than
+production's `max_capacity = 12` at 1 vCPU per task. If it is, autoscaling silently
+fails to place tasks during exactly the traffic spike it exists to absorb, and the
+failure surfaces as ECS service events rather than as a metric anyone is watching.
+
+Check with
+`aws service-quotas get-service-quota --service-code fargate --quota-code L-3032A538`
+and request headroom well above `max_capacity`. This is infrastructure that cannot
+be provisioned by Terraform and has a human turnaround time, which is why it
+belongs before launch rather than during it.
+
+The `<prefix>-ecs-at-max-capacity` alarm now covers the symptom, but an alarm is
+not a substitute for having the capacity.
+
 ### 2. Route the critical SNS topic to a pager
 
 **Effort:** an hour. Email is a starting point, not an on-call rotation. Add a
@@ -115,6 +132,50 @@ resilience and does not require the full multi-region design conversation.
 Note the KMS implication: the destination region needs its own key, and the source key
 policy must permit the copy. The `data` key policy already has a `ViaService`-scoped
 statement anticipating this.
+
+### 10a. Real-time detection of out-of-band changes
+
+**Effort:** half a day. An EventBridge rule on CloudTrail management events, firing
+when a mutating API call's `userIdentity.arn` is not the Terraform apply role, into
+the warning SNS topic.
+
+The preventive control (the console mutation guardrail in
+`bootstrap/guardrails.tf`) and the scheduled drift plan already exist. The gap
+between them is time: the scheduled plan runs each weekday morning, so an
+out-of-band change made at 09:00 is not noticed until the next day. This closes
+that to minutes and, unlike a plan diff, tells you *who* made the change without
+anyone having to search CloudTrail.
+
+Left out of this repository deliberately: it depends on an organisation trail
+existing, and it belongs in the security baseline alongside CloudTrail, GuardDuty
+and Config rather than in the application platform's stack.
+
+### 10b. Attach the guardrail as an SCP
+
+**Effort:** an hour, once AWS Organizations exists. `bootstrap` already outputs the
+policy in SCP-ready form (`console_mutation_scp_json`).
+
+As an IAM policy it only binds the roles it is attached to, and an administrator
+can detach it. As an SCP it binds every principal in the account including root and
+cannot be removed from inside the account. Same document, materially different
+strength — this is the single highest-value change once Organizations is in place.
+
+### 10c. Tamper-evident logs, and state bucket replication
+
+**Effort:** half a day each.
+
+**S3 Object Lock** in governance mode on the ALB access log bucket. Access logs are
+the forensic record of an abuse investigation, and right now someone with delete
+permission on the bucket can remove the evidence. Object Lock must be enabled at
+bucket creation, so this is a bucket replacement rather than an edit — worth
+scheduling deliberately. Note that versioning alone (which a scanner will suggest)
+does not achieve this; a delete-marker plus version deletion still removes the
+object.
+
+**Cross-region replication on the Terraform state bucket.** State is versioned with
+90 days of history, which covers a bad apply but not the loss of the region or of
+the bucket itself. Checkov flags this (`CKV_AWS_144`) and it is currently skipped;
+the skip is honest but the finding is reasonable.
 
 ### 11. CodeDeploy blue/green with canary shifting
 

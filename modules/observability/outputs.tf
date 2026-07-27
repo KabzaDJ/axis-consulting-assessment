@@ -35,6 +35,8 @@ output "alarm_names" {
       aws_cloudwatch_metric_alarm.application_errors.alarm_name,
     ],
     aws_cloudwatch_metric_alarm.ecs_running_tasks_low[*].alarm_name,
+    aws_cloudwatch_metric_alarm.ecs_at_max_capacity[*].alarm_name,
+    aws_cloudwatch_metric_alarm.db_cpu_credits_low[*].alarm_name,
     [for a in aws_cloudwatch_metric_alarm.nat_port_allocation_errors : a.alarm_name],
   )
 }

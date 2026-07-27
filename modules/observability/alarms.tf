@@ -235,9 +235,73 @@ resource "aws_cloudwatch_metric_alarm" "ecs_running_tasks_low" {
   tags = merge(local.tags, { Name = "${var.name_prefix}-ecs-running-tasks-low" })
 }
 
+# Autoscaling is a safety net right up until it reaches max_capacity, at which
+# point it silently stops being one: load keeps climbing, the CPU alarm fires,
+# and nothing more can be done automatically. This alarm names that specific
+# condition, because "CPU is high" and "CPU is high AND we cannot add capacity"
+# call for very different responses at 3am.
+#
+# It is also the signal that the Fargate vCPU service quota may be the real
+# ceiling rather than max_capacity -- see docs/improvements.md.
+resource "aws_cloudwatch_metric_alarm" "ecs_at_max_capacity" {
+  count = var.container_insights_enabled ? 1 : 0
+
+  alarm_name        = "${var.name_prefix}-ecs-at-max-capacity"
+  alarm_description = "Service is running at its autoscaling maximum of ${var.ecs_max_running_tasks} tasks. There is no headroom left; raise max_capacity or find out why load is this high."
+
+  namespace           = "ECS/ContainerInsights"
+  metric_name         = "RunningTaskCount"
+  statistic           = "Maximum"
+  period              = 300
+  comparison_operator = "GreaterThanOrEqualToThreshold"
+  threshold           = var.ecs_max_running_tasks
+  evaluation_periods  = 2
+  datapoints_to_alarm = 2
+
+  dimensions = {
+    ClusterName = var.ecs_cluster_name
+    ServiceName = var.ecs_service_name
+  }
+
+  treat_missing_data = "notBreaching"
+  alarm_actions      = [aws_sns_topic.warning.arn]
+
+  tags = merge(local.tags, { Name = "${var.name_prefix}-ecs-at-max-capacity" })
+}
+
 # ---------------------------------------------------------------------------
 # Database
 # ---------------------------------------------------------------------------
+
+# Burstable instances only. A t-family database that exhausts its CPU credits
+# drops to baseline performance, which presents as sudden unexplained latency
+# with no corresponding change in traffic -- one of the harder production
+# problems to diagnose if you are not watching for it. Non-burstable classes do
+# not publish this metric, so the alarm would sit in INSUFFICIENT_DATA forever.
+resource "aws_cloudwatch_metric_alarm" "db_cpu_credits_low" {
+  count = startswith(var.db_instance_class, "db.t") ? 1 : 0
+
+  alarm_name        = "${var.name_prefix}-rds-cpu-credits-low"
+  alarm_description = "Burstable database ${var.db_instance_class} is running low on CPU credits. Once exhausted it falls to baseline performance, which looks like unexplained latency. Either the instance is undersized or something is consuming more CPU than expected."
+
+  namespace           = "AWS/RDS"
+  metric_name         = "CPUCreditBalance"
+  statistic           = "Minimum"
+  period              = 300
+  comparison_operator = "LessThanThreshold"
+  threshold           = 30
+  evaluation_periods  = 2
+  datapoints_to_alarm = 2
+
+  dimensions = {
+    DBInstanceIdentifier = var.db_instance_id
+  }
+
+  treat_missing_data = "notBreaching"
+  alarm_actions      = [aws_sns_topic.warning.arn]
+
+  tags = merge(local.tags, { Name = "${var.name_prefix}-rds-cpu-credits-low" })
+}
 
 resource "aws_cloudwatch_metric_alarm" "db_cpu_high" {
   alarm_name        = "${var.name_prefix}-rds-cpu-high"

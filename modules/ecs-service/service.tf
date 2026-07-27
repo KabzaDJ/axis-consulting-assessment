@@ -118,7 +118,13 @@ resource "aws_ecs_service" "this" {
 
   # Tasks inherit the service's tags, so per-task cost allocation and filtering
   # work without tagging tasks separately.
-  propagate_tags         = "SERVICE"
+  propagate_tags = "SERVICE"
+
+  # Adds the AWS-managed aws:ecs:clusterName and aws:ecs:serviceName tags to
+  # tasks. These are what let Cost Explorer break Fargate spend down by service
+  # rather than reporting one undifferentiated ECS line.
+  enable_ecs_managed_tags = true
+
   enable_execute_command = var.enable_execute_command
 
   health_check_grace_period_seconds  = var.health_check_grace_period
@@ -171,6 +177,8 @@ resource "aws_ecs_service" "this" {
   # reports success while the circuit breaker is still rolling back, and the
   # pipeline goes green on a deployment that did not happen.
   wait_for_steady_state = var.wait_for_steady_state
+
+  tags = merge(local.tags, { Name = "${var.name_prefix}-${var.container_name}" })
 
   lifecycle {
     # Application Auto Scaling owns the task count at runtime. Without this,

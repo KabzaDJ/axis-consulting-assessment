@@ -1,0 +1,50 @@
+# Gitleaks configuration.
+#
+# Runs as a BLOCKING gate, first in the pipeline, over the FULL git history --
+# not just the diff. A credential is compromised the moment it is pushed, and
+# a later commit that "removes" it does not remove it from the pack file. The
+# only useful place to catch one is before the merge.
+#
+# This complements, rather than replaces, GitHub's own push protection (see
+# docs/pipeline.md): push protection blocks recognised provider tokens at push
+# time, gitleaks catches the broader entropy-based and pattern-based cases and
+# gives the repository a policy it owns.
+
+[extend]
+# Start from the maintained upstream rule set (AWS keys, GitHub tokens, private
+# keys, high-entropy strings, ~170 providers) rather than reinventing it.
+useDefault = true
+
+[allowlist]
+description = "Placeholders and documentation in this repository"
+
+paths = [
+  # Terraform lock files are hashes of provider binaries, and h1: hashes look
+  # like secrets to an entropy check.
+  '''\.terraform\.lock\.hcl$''',
+]
+
+regexes = [
+  # Placeholder AWS account IDs used throughout the tfvars and docs. These are
+  # deliberately not real accounts; every occurrence is marked REPLACE.
+  '''111111111111''',
+  '''222222222222''',
+
+  # Placeholder ACM certificate and KMS key ARNs -- all-zero UUIDs.
+  '''00000000-0000-0000-0000-000000000000''',
+
+  # GitHub's published OIDC thumbprints in bootstrap/github_oidc.tf. These are
+  # public certificate fingerprints, not credentials, but they are 40-character
+  # hex strings and so look like secrets to an entropy rule.
+  '''6938fd4d98bab03faadb97b34396831e3780aea1''',
+  '''1c58a3a8518e8759bf075b76b750d4f2df264fcd''',
+
+  # The example password placeholder in the bootstrap SQL in the RDS module
+  # README. It is the literal string, not a password.
+  '''from-secrets-manager''',
+]
+
+# NOTE: there is deliberately no allowlist entry for anything under
+# environments/*/terraform.tfvars beyond the placeholders above. Those files are
+# committed on purpose and must stay scannable -- they are exactly where a real
+# credential would be pasted by accident.

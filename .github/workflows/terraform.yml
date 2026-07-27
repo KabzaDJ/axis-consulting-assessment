@@ -1,21 +1,28 @@
 name: terraform
 
-# Plan on every pull request, apply only from main behind a protected GitHub
-# Environment. Credentials come from OIDC role assumption -- there are no
-# long-lived AWS access keys stored in this repository.
+# CI/CD for infrastructure.
+#
+#   pull request   secret scan -> static checks -> IaC scan -> plan (both envs)
+#   push to main   all of the above, then automatically deploy staging, verify
+#                  it, then hold for two independent approvals before
+#                  production
+#
+# Credentials come from OIDC role assumption. There are no long-lived AWS
+# access keys in this repository or in GitHub secrets.
 
 on:
   pull_request:
     branches: [main]
   push:
     branches: [main]
+  # Manual re-run of the full pipeline against current main. Deliberately takes
+  # no inputs: there is no "skip staging" switch, because a flag that lets one
+  # person bypass the staging gate is a weaker control than the two approvals
+  # sitting next to it. To retry a failed production apply, use GitHub's
+  # "Re-run failed jobs" -- it re-runs only what failed, leaves the successful
+  # staging deploy alone, and re-requests the environment approvals, which is
+  # exactly what a second attempt at production should require.
   workflow_dispatch:
-    inputs:
-      environment:
-        description: Environment to apply
-        required: true
-        type: choice
-        options: [staging, prod]
 
 permissions:
   contents: read
@@ -23,13 +30,62 @@ permissions:
 env:
   TF_VERSION: "1.10.5"
   TFLINT_VERSION: "v0.53.0"
+  GITLEAKS_VERSION: "8.30.1"
   AWS_REGION: eu-west-1
 
+# Two levels of concurrency control, protecting different things.
+#
+# This one stops duplicate runs of this workflow on the same ref -- rapid pushes
+# to main, say. It does NOT protect the state files, because it is keyed on the
+# ref: a plan on refs/pull/7/merge and an apply on refs/heads/main land in
+# different groups and would run at the same time, against the same state.
+#
+# cancel-in-progress is false and must stay false. Cancelling a terraform apply
+# mid-flight leaves a held state lock and a half-applied change. The CI minutes
+# saved by cancelling superseded PR runs are not worth a stuck lock that blocks
+# every subsequent plan and apply for that environment.
+concurrency:
+  group: terraform-${{ github.ref }}
+  cancel-in-progress: false
+
 jobs:
-  # -------------------------------------------------------------------------
-  # Static checks. Fast, need no credentials, and catch most review comments
-  # before a human writes them.
-  # -------------------------------------------------------------------------
+  # =========================================================================
+  # 1. Secret scanning
+  #
+  # First, and blocking. A credential committed to git is compromised the
+  # moment it is pushed, and rewriting history does not un-compromise it --
+  # so the only useful place to catch it is before the merge.
+  #
+  # Scans full history, not just the diff: a secret introduced three commits
+  # ago and "removed" in the next one is still in the pack file.
+  # =========================================================================
+  secrets:
+    name: secret scan
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0 # full history — a shallow clone defeats the point
+
+      - name: Install gitleaks
+        run: |
+          set -euo pipefail
+          curl -sSfL -o gitleaks.tar.gz \
+            "https://github.com/gitleaks/gitleaks/releases/download/v${GITLEAKS_VERSION}/gitleaks_${GITLEAKS_VERSION}_linux_x64.tar.gz"
+          tar -xzf gitleaks.tar.gz gitleaks
+          sudo install gitleaks /usr/local/bin/
+
+      - name: Scan git history
+        run: gitleaks detect --source . --config .gitleaks.toml --redact --verbose
+
+      # Catches a secret staged in the working tree that is not yet committed,
+      # which `detect` does not look at.
+      - name: Scan working tree
+        run: gitleaks detect --source . --config .gitleaks.toml --redact --no-git
+
+  # =========================================================================
+  # 2. Static checks — fast, no credentials needed
+  # =========================================================================
   static:
     name: format, validate, lint
     runs-on: ubuntu-latest
@@ -44,9 +100,9 @@ jobs:
       - name: terraform fmt
         run: terraform fmt -check -recursive -diff
 
-      # -backend=false so validation needs no state access and therefore no
-      # credentials. Every directory is validated, not just the environments,
-      # so a module broken in isolation is caught here.
+      # -backend=false so validation needs no state access and no credentials.
+      # Every directory is validated, so a module broken in isolation is caught
+      # here rather than when someone next uses it.
       - name: terraform validate
         run: |
           set -euo pipefail
@@ -71,14 +127,22 @@ jobs:
           tflint --init
           tflint --recursive --config="$(pwd)/.tflint.hcl"
 
-  # -------------------------------------------------------------------------
-  # Security scanning. Non-blocking on findings by design: these tools produce
-  # false positives, and a gate that is routinely overridden stops being a
-  # gate. Results are uploaded to the Security tab where they can be triaged
-  # and dismissed with a reason.
-  # -------------------------------------------------------------------------
-  security:
-    name: security scan
+  # =========================================================================
+  # 3. Infrastructure-as-code scanning
+  #
+  # Two scanners, deliberately. Trivy and Checkov have overlapping but not
+  # identical rule sets, and the disagreements are usually the interesting
+  # findings. Both are BLOCKING on HIGH/CRITICAL.
+  #
+  # Blocking is a real choice with a real cost: a false positive stops the
+  # pipeline. The alternative -- non-blocking scans whose findings accumulate
+  # in a tab nobody opens -- is not a control at all. False positives are
+  # handled by an explicit, commented suppression in .trivyignore or
+  # .checkov.yml, which makes each exception a reviewed decision with an
+  # author rather than a silent omission.
+  # =========================================================================
+  iac-scan:
+    name: IaC security scan
     runs-on: ubuntu-latest
     permissions:
       contents: read
@@ -86,35 +150,86 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - name: Trivy IaC scan
+      # Severity threshold (HIGH,CRITICAL) comes from trivy.yaml.
+      # Suppressions, each with a reason and an expiry, from .trivyignore.yaml.
+      - name: Trivy — config scan (blocking)
         uses: aquasecurity/trivy-action@0.28.0
         with:
           scan-type: config
           scan-ref: .
+          trivy-config: trivy.yaml
+          trivyignores: .trivyignore.yaml
+          exit-code: "1"
+
+      # Re-run at every severity to populate the Security tab. The gate above
+      # has already decided pass/fail; this is for triage and history, so
+      # MEDIUM and LOW are visible without blocking on them.
+      - name: Trivy — SARIF report
+        uses: aquasecurity/trivy-action@0.28.0
+        if: ${{ !cancelled() }}
+        with:
+          scan-type: config
+          scan-ref: .
+          trivyignores: .trivyignore.yaml
+          severity: CRITICAL,HIGH,MEDIUM,LOW
           format: sarif
           output: trivy.sarif
-          severity: HIGH,CRITICAL
           exit-code: "0"
 
-      - name: Upload results
+      - name: Checkov (blocking)
+        uses: bridgecrewio/checkov-action@v12
+        with:
+          directory: .
+          framework: terraform
+          config_file: .checkov.yml
+          output_format: cli,sarif
+          output_file_path: console,checkov.sarif
+          soft_fail: false
+
+      - name: Upload Trivy findings
         uses: github/codeql-action/upload-sarif@v3
-        if: always()
+        if: ${{ !cancelled() }}
         with:
           sarif_file: trivy.sarif
           category: trivy-iac
 
-  # -------------------------------------------------------------------------
-  # Plan. Runs against both environments so a change to a shared module shows
-  # its effect on production even when the pull request only mentions staging.
-  # -------------------------------------------------------------------------
+      - name: Upload Checkov findings
+        uses: github/codeql-action/upload-sarif@v3
+        if: ${{ !cancelled() }}
+        with:
+          sarif_file: checkov.sarif
+          category: checkov-iac
+
+  # =========================================================================
+  # 4. Plan
+  #
+  # Runs against BOTH environments on every pull request, so a change to a
+  # shared module shows its production effect even when the PR only mentions
+  # staging.
+  #
+  # The rendered plan is scanned as well as the source. Static analysis reads
+  # the configuration; the plan knows what will actually exist after variables,
+  # defaults, conditionals and for_each have been resolved. They catch
+  # different things.
+  # =========================================================================
   plan:
     name: plan (${{ matrix.environment }})
     runs-on: ubuntu-latest
-    needs: static
+    needs: [secrets, static, iac-scan]
+    # The real guard. Keyed on the state file, because that is the resource
+    # actually being contended for -- with use_lockfile = true, `plan` takes a
+    # lock too, not just `apply`. Concurrency groups are repository-scoped, so
+    # this group is shared with the apply jobs below and with the scheduled
+    # drift workflow. Without it, a PR plan and a main apply against the same
+    # environment collide and one fails on -lock-timeout after stalling 5
+    # minutes -- two open PRs plus a merge is enough to hit it.
+    concurrency:
+      group: tfstate-${{ matrix.environment }}
+      cancel-in-progress: false
     permissions:
       contents: read
-      id-token: write # required to request the OIDC token
-      pull-requests: write # to post the plan summary
+      id-token: write # request the OIDC token
+      security-events: write
     strategy:
       fail-fast: false
       matrix:
@@ -133,11 +248,11 @@ jobs:
           terraform_version: ${{ env.TF_VERSION }}
           terraform_wrapper: false
 
+      # -lockfile=readonly makes CI fail rather than silently updating
+      # .terraform.lock.hcl, so a provider version can only change through a
+      # reviewed commit.
       - name: init
         working-directory: environments/${{ matrix.environment }}
-        # -lockfile=readonly makes CI fail rather than silently updating
-        # .terraform.lock.hcl, so provider versions can only change through a
-        # reviewed commit.
         run: terraform init -input=false -lockfile=readonly
 
       - name: plan
@@ -153,11 +268,22 @@ jobs:
           echo "exitcode=$code" >> "$GITHUB_OUTPUT"
           [ $code -eq 1 ] && exit 1
           terraform show -no-color tfplan > plan.txt
+          terraform show -json tfplan > plan.json
           exit 0
 
-      # The plan file can contain resource attributes that are sensitive in
-      # aggregate, so it is retained briefly and only for this repository.
-      - name: upload plan
+      - name: Scan rendered plan
+        uses: bridgecrewio/checkov-action@v12
+        with:
+          file: environments/${{ matrix.environment }}/plan.json
+          config_file: .checkov.yml
+          output_format: cli
+          output_file_path: console
+          soft_fail: false
+
+      # The plan may contain resource attributes that are sensitive in
+      # aggregate, so retention is short. plan.json is not uploaded at all --
+      # it is the most detailed artifact and has already served its purpose.
+      - name: Upload plan
         uses: actions/upload-artifact@v4
         with:
           name: tfplan-${{ matrix.environment }}
@@ -166,7 +292,7 @@ jobs:
             environments/${{ matrix.environment }}/plan.txt
           retention-days: 5
 
-      - name: summarise
+      - name: Summarise
         working-directory: environments/${{ matrix.environment }}
         run: |
           {
@@ -179,25 +305,31 @@ jobs:
             echo '<details><summary>Plan output</summary>'
             echo
             echo '```terraform'
-            # Truncated: a full plan can exceed the 1 MiB step-summary limit.
             head -c 60000 plan.txt
             echo '```'
             echo '</details>'
           } >> "$GITHUB_STEP_SUMMARY"
 
-  # -------------------------------------------------------------------------
-  # Apply. Gated on the GitHub Environment, whose protection rules (required
-  # reviewers, wait timer) are the approval mechanism. The AWS apply role's
-  # trust policy only accepts tokens carrying `environment:<name>`, so the gate
-  # cannot be bypassed by pushing a branch -- it is enforced by IAM, not just
-  # by workflow logic.
-  # -------------------------------------------------------------------------
-  apply:
-    name: apply (${{ github.event.inputs.environment || 'staging' }})
+  # =========================================================================
+  # 5. CD — staging deploys automatically on merge to main
+  #
+  # This is the continuous-delivery half. Merging to main is the decision to
+  # ship; staging then deploys without further gating, because a staging
+  # deployment that needs an approval is a staging deployment that stops
+  # happening, and a stale staging environment is not a pre-production gate.
+  # =========================================================================
+  deploy-staging:
+    name: deploy staging
     runs-on: ubuntu-latest
-    needs: [static, plan]
-    if: github.ref == 'refs/heads/main' && (github.event_name == 'push' || github.event_name == 'workflow_dispatch')
-    environment: ${{ github.event.inputs.environment || 'staging' }}
+    needs: [plan]
+    if: github.ref == 'refs/heads/main'
+    # Shared with the plan job and the drift workflow for this environment.
+    concurrency:
+      group: tfstate-staging
+      cancel-in-progress: false
+    environment:
+      name: staging
+      url: https://${{ steps.outputs.outputs.alb_dns }}
     permissions:
       contents: read
       id-token: write
@@ -208,7 +340,7 @@ jobs:
         with:
           role-to-assume: ${{ vars.AWS_APPLY_ROLE_ARN }}
           aws-region: ${{ env.AWS_REGION }}
-          role-session-name: tf-apply-${{ github.run_id }}
+          role-session-name: tf-apply-staging-${{ github.run_id }}
 
       - uses: hashicorp/setup-terraform@v3
         with:
@@ -216,32 +348,240 @@ jobs:
           terraform_wrapper: false
 
       - name: init
-        working-directory: environments/${{ github.event.inputs.environment || 'staging' }}
+        working-directory: environments/staging
         run: terraform init -input=false -lockfile=readonly
 
-      # Deliberately re-planning rather than applying the artifact from the plan
-      # job. A saved plan from a pull request may be hours old and was produced
-      # before other merges to main; applying it would apply a stale view of the
-      # world. The trade-off is that the applied plan is not byte-identical to
-      # the reviewed one, which is why the diff is printed again below.
+      # Deliberately re-planning rather than applying the artifact from the
+      # plan job. A saved plan may be hours old and was produced before other
+      # merges to main; applying it would apply a stale view of the world.
+      # The trade-off is that the applied plan is not byte-identical to the
+      # reviewed one, which is why it is printed again here.
       - name: plan
-        working-directory: environments/${{ github.event.inputs.environment || 'staging' }}
-        run: terraform plan -input=false -lock-timeout=5m -out=tfplan
+        working-directory: environments/staging
+        run: |
+          terraform plan -input=false -lock-timeout=5m -out=tfplan
+          terraform show -no-color tfplan | head -c 40000 >> "$GITHUB_STEP_SUMMARY"
 
       - name: apply
-        working-directory: environments/${{ github.event.inputs.environment || 'staging' }}
+        working-directory: environments/staging
         run: terraform apply -input=false -lock-timeout=5m -auto-approve tfplan
 
       - name: outputs
-        working-directory: environments/${{ github.event.inputs.environment || 'staging' }}
-        # Plain `terraform output`, not -json: it renders any output marked
-        # sensitive as <sensitive> instead of printing it into a step summary
-        # that everyone with repository read access can see.
+        id: outputs
+        working-directory: environments/staging
+        run: echo "alb_dns=$(terraform output -raw alb_dns_name)" >> "$GITHUB_OUTPUT"
+
+  # =========================================================================
+  # 6. Verify staging before offering promotion
+  #
+  # `terraform apply` succeeding means the resources exist, not that the
+  # platform works. This is the difference between "deployed" and "working",
+  # and it is what makes the production approval a decision about a known-good
+  # build rather than a hopeful one.
+  # =========================================================================
+  verify-staging:
+    name: verify staging
+    runs-on: ubuntu-latest
+    needs: [deploy-staging]
+    if: github.ref == 'refs/heads/main'
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ vars.AWS_PLAN_ROLE_ARN }}
+          aws-region: ${{ env.AWS_REGION }}
+          role-session-name: tf-verify-staging-${{ github.run_id }}
+
+      - name: ECS service reached steady state
+        run: |
+          set -euo pipefail
+          CLUSTER="merchant-platform-staging-cluster"
+          SERVICE="merchant-platform-staging-app"
+          aws ecs wait services-stable --cluster "$CLUSTER" --services "$SERVICE"
+          running=$(aws ecs describe-services --cluster "$CLUSTER" --services "$SERVICE" \
+            --query 'services[0].runningCount' --output text)
+          echo "running tasks: $running"
+          [ "$running" -ge 2 ] || { echo "::error::expected at least 2 running tasks, got $running"; exit 1; }
+
+      - name: Load balancer targets are healthy
+        run: |
+          set -euo pipefail
+          TG=$(aws elbv2 describe-target-groups \
+            --names merchant-platform-staging-app \
+            --query 'TargetGroups[0].TargetGroupArn' --output text)
+          unhealthy=$(aws elbv2 describe-target-health --target-group-arn "$TG" \
+            --query "length(TargetHealthDescriptions[?TargetHealth.State!='healthy'])" --output text)
+          echo "unhealthy targets: $unhealthy"
+          [ "$unhealthy" -eq 0 ] || { echo "::error::$unhealthy unhealthy targets"; exit 1; }
+
+      - name: No alarms in ALARM state
+        run: |
+          set -euo pipefail
+          inalarm=$(aws cloudwatch describe-alarms \
+            --alarm-name-prefix merchant-platform-staging \
+            --state-value ALARM --query 'length(MetricAlarms)' --output text)
+          echo "alarms firing: $inalarm"
+          [ "$inalarm" -eq 0 ] || {
+            aws cloudwatch describe-alarms --alarm-name-prefix merchant-platform-staging \
+              --state-value ALARM --query 'MetricAlarms[].AlarmName' --output text
+            echo "::error::staging has $inalarm firing alarms; not promoting"
+            exit 1
+          }
+
+  # =========================================================================
+  # 7. Production approval — gate one of two
+  #
+  # GitHub Environments do NOT support "N of M reviewers": when several
+  # reviewers are listed, any ONE of them can approve. Two sequential
+  # environment gates with DISJOINT reviewer teams is how two genuinely
+  # independent approvals are enforced.
+  #
+  # Required GitHub configuration (see docs/pipeline.md):
+  #   environment prod-approval : required reviewers = @platform-engineers
+  #                               prevent self-review = ON
+  #   environment prod          : required reviewers = @platform-leads
+  #                               prevent self-review = ON
+  #                               deployment branches = main only
+  #
+  # The teams MUST NOT overlap. One person in both could approve both gates,
+  # which silently reduces this back to a single approval.
+  #
+  # `needs:` is what enforces "provided all other checks have succeeded" --
+  # this job is unreachable unless secret scanning, static checks, both IaC
+  # scanners, both plans, the staging deploy and the staging verification all
+  # passed.
+  # =========================================================================
+  approve-prod:
+    name: production approval (1 of 2)
+    runs-on: ubuntu-latest
+    needs: [secrets, static, iac-scan, plan, verify-staging]
+    # !cancelled() rather than always(): always() also evaluates when somebody
+    # cancels the run, which would offer a production approval for a pipeline
+    # that was deliberately stopped. The explicit result checks are what enforce
+    # "provided all other checks have succeeded" -- `needs` alone does not,
+    # because a skipped dependency does not count as a failure.
+    if: |
+      !cancelled() &&
+      github.ref == 'refs/heads/main' &&
+      needs.secrets.result == 'success' &&
+      needs.static.result == 'success' &&
+      needs.iac-scan.result == 'success' &&
+      needs.plan.result == 'success' &&
+      needs.verify-staging.result == 'success'
+    environment: prod-approval
+    steps:
+      - name: Record first approval
         run: |
           {
-            echo "### Applied: ${{ github.event.inputs.environment || 'staging' }}"
+            echo "### Production approval — gate 1 of 2"
+            echo
+            echo "| | |"
+            echo "|---|---|"
+            echo "| Approved by | @${{ github.actor }} (gate 1) |"
+            echo "| Commit | \`${{ github.sha }}\` |"
+            echo "| Staging | verified |"
+            echo
+            echo "Gate 2 requires a reviewer from a different team."
+          } >> "$GITHUB_STEP_SUMMARY"
+
+  # =========================================================================
+  # 8. Production apply — gate two of two
+  # =========================================================================
+  deploy-prod:
+    name: deploy production (2 of 2)
+    runs-on: ubuntu-latest
+    needs: [approve-prod]
+    concurrency:
+      group: tfstate-prod
+      cancel-in-progress: false
+    environment:
+      name: prod
+      url: https://${{ steps.outputs.outputs.alb_dns }}
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ vars.AWS_APPLY_ROLE_ARN }}
+          aws-region: ${{ env.AWS_REGION }}
+          role-session-name: tf-apply-prod-${{ github.run_id }}
+
+      - uses: hashicorp/setup-terraform@v3
+        with:
+          terraform_version: ${{ env.TF_VERSION }}
+          terraform_wrapper: false
+
+      - name: init
+        working-directory: environments/prod
+        run: terraform init -input=false -lockfile=readonly
+
+      - name: plan
+        working-directory: environments/prod
+        run: |
+          terraform plan -input=false -lock-timeout=5m -out=tfplan
+          terraform show -no-color tfplan | head -c 40000 >> "$GITHUB_STEP_SUMMARY"
+
+      - name: apply
+        working-directory: environments/prod
+        run: terraform apply -input=false -lock-timeout=5m -auto-approve tfplan
+
+      - name: outputs
+        id: outputs
+        working-directory: environments/prod
+        # Plain `terraform output`, not -json: it renders anything marked
+        # sensitive as <sensitive> rather than printing it into a step summary
+        # visible to everyone with repository read access.
+        run: |
+          echo "alb_dns=$(terraform output -raw alb_dns_name)" >> "$GITHUB_OUTPUT"
+          {
+            echo "### Applied to production"
             echo
             echo '```'
             terraform output
             echo '```'
           } >> "$GITHUB_STEP_SUMMARY"
+
+  # =========================================================================
+  # 9. Verify production
+  # =========================================================================
+  verify-prod:
+    name: verify production
+    runs-on: ubuntu-latest
+    needs: [deploy-prod]
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ vars.AWS_PLAN_ROLE_ARN }}
+          aws-region: ${{ env.AWS_REGION }}
+          role-session-name: tf-verify-prod-${{ github.run_id }}
+
+      - name: ECS service reached steady state
+        run: |
+          set -euo pipefail
+          aws ecs wait services-stable \
+            --cluster merchant-platform-prod-cluster \
+            --services merchant-platform-prod-app
+          running=$(aws ecs describe-services \
+            --cluster merchant-platform-prod-cluster \
+            --services merchant-platform-prod-app \
+            --query 'services[0].runningCount' --output text)
+          [ "$running" -ge 3 ] || { echo "::error::expected at least 3 running tasks, got $running"; exit 1; }
+
+      - name: Load balancer targets are healthy
+        run: |
+          set -euo pipefail
+          TG=$(aws elbv2 describe-target-groups --names merchant-platform-prod-app \
+            --query 'TargetGroups[0].TargetGroupArn' --output text)
+          unhealthy=$(aws elbv2 describe-target-health --target-group-arn "$TG" \
+            --query "length(TargetHealthDescriptions[?TargetHealth.State!='healthy'])" --output text)
+          [ "$unhealthy" -eq 0 ] || { echo "::error::$unhealthy unhealthy targets in production"; exit 1; }

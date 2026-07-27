@@ -22,6 +22,27 @@ github_repository           = "KabzaDJ/axis-consulting-assessment" # REPLACE
 github_apply_environments   = ["staging", "prod"]
 ci_managed_regions          = ["eu-west-1"]
 
+# IAM resources the apply role may manage. Must cover every environment's
+# name_prefix ("<project>-<environment>-"). Keeping this tight is what stops
+# iam:PassRole / iam:UpdateAssumeRolePolicy from being an escalation path.
+workload_iam_name_patterns = ["merchant-platform-*"]
+
+# ---- Drift prevention ----
+# The IAM policy is created by default; attaching it is opt-in because the
+# human/SSO roles are usually owned by an identity stack outside this repo.
+# The stronger control is the SCP form -- see the console_mutation_scp_json
+# output and docs/pipeline.md.
+create_console_mutation_guardrail = true
+guardrail_attach_role_names       = [
+  # "PlatformEngineer",
+  # "ReadOnlyProduction",
+]
+
+# Principals allowed to bypass the guardrail. Keep short; alarm on use.
+break_glass_principal_arns = [
+  # "arn:aws:iam::111111111111:role/BreakGlassAdmin",
+]
+
 tags = {
   Project     = "merchant-platform"
   Environment = "shared"

@@ -1,0 +1,32 @@
+# Trivy configuration for infrastructure-as-code scanning.
+#
+# The gate in CI blocks on HIGH and CRITICAL. MEDIUM and LOW are reported to the
+# GitHub Security tab but do not fail the build: blocking on everything trains
+# people to add blanket suppressions, which is worse than a triaged backlog.
+#
+# Current accepted MEDIUM/LOW, reviewed rather than ignored:
+#   AWS-0090 (MEDIUM) S3 versioning on the ALB access log bucket. Log objects
+#            are written once and never modified, so versions would only
+#            accumulate cost. The control that actually matters for tamper
+#            evidence is S3 Object Lock, which is in docs/improvements.md --
+#            versioning alone does not stop a deletion by someone covering
+#            their tracks.
+#   AWS-0089 (LOW) S3 server access logging on the state and ALB log buckets.
+#            CloudTrail S3 data events are the better control for both (they
+#            capture the caller identity, which access logs do not) and belong
+#            in the organisation-level security baseline rather than here.
+
+severity:
+  - HIGH
+  - CRITICAL
+
+misconfiguration:
+  # Community modules are third-party code; their findings are not actionable in
+  # this repository and would drown the signal from our own. This repo uses no
+  # community modules today, so the setting is pre-emptive.
+  terraform:
+    exclude-downloaded-modules: true
+
+scan:
+  skip-dirs:
+    - "**/.terraform"

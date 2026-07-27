@@ -1,0 +1,43 @@
+# Code owners.
+#
+# With "Require review from Code Owners" enabled in branch protection, a change
+# to any path below cannot merge without an approval from the listed team. This
+# is the FIRST of the human gates -- the two production environment approvals
+# are the second and third.
+#
+# Replace these placeholder teams with real ones before enabling.
+
+# Default: any change to the repository.
+*                           @KabzaDJ/platform-engineers
+
+# ---------------------------------------------------------------------------
+# Higher-risk paths, requiring the leads team in addition to the default.
+# ---------------------------------------------------------------------------
+
+# The state backend and the CI identity. A mistake here is an account-level
+# security issue, not an application outage: this is where the OIDC trust
+# policies, the CI role permissions, the permissions boundary and the console
+# mutation guardrail live.
+/bootstrap/                 @KabzaDJ/platform-engineers @KabzaDJ/platform-leads
+
+# The pipeline defines its own gates. Without this line, a pull request could
+# weaken or remove the approval requirements that are supposed to protect
+# production -- and would only need the approvals it had just deleted.
+/.github/                   @KabzaDJ/platform-engineers @KabzaDJ/platform-leads
+
+# Scanner configuration. Adding a skip here is accepting a security finding, so
+# it should be reviewed as a security decision rather than as a config tweak.
+/.checkov.yml               @KabzaDJ/platform-engineers @KabzaDJ/platform-leads
+/.trivyignore.yaml          @KabzaDJ/platform-engineers @KabzaDJ/platform-leads
+/trivy.yaml                 @KabzaDJ/platform-engineers @KabzaDJ/platform-leads
+/.gitleaks.toml             @KabzaDJ/platform-engineers @KabzaDJ/platform-leads
+
+# Production configuration: sizing, thresholds, retention, alert routing.
+/environments/prod/         @KabzaDJ/platform-engineers @KabzaDJ/platform-leads
+
+# The production guard-rail preconditions live here. Weakening them should be
+# as hard as weakening the thing they protect.
+/modules/platform/          @KabzaDJ/platform-engineers @KabzaDJ/platform-leads
+
+# The data store and its credential design.
+/modules/rds-postgres/      @KabzaDJ/platform-engineers @KabzaDJ/platform-leads

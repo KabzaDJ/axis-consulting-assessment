@@ -291,10 +291,12 @@ module "observability" {
   ecs_cluster_name           = module.compute.cluster_name
   ecs_service_name           = module.compute.service_name
   ecs_min_running_tasks      = var.compute.min_capacity
+  ecs_max_running_tasks      = var.compute.max_capacity
   container_insights_enabled = var.compute.enable_container_insights
   application_log_group_name = module.compute.log_group_name
 
   db_instance_id          = module.database.db_instance_id
+  db_instance_class       = var.database.instance_class
   db_allocated_storage_gb = var.database.allocated_storage
   db_instance_memory_gb   = var.database.instance_memory_gb
   db_max_connections      = var.database.max_connections

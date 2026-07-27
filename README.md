@@ -130,7 +130,7 @@ no route to the internet at all.
 | **Compute** | ECS cluster with Container Insights and an encrypted, audited ECS Exec channel; Fargate task definition (non-root, read-only root filesystem, init process); service with rolling deploys and a rollback circuit breaker; CPU and request-count autoscaling; scoped execution and task roles |
 | **Data** | Multi-AZ RDS for PostgreSQL — CMK-encrypted, private, deletion-protected, 30 days of backups, Performance Insights, Enhanced Monitoring, engine logs to CloudWatch; parameter group enforcing TLS; subnet group; application credential secret |
 | **Security** | Two KMS CMKs split by audience; a permissions boundary on every workload role; security groups with least-privilege ingress and enumerated egress |
-| **Operations** | Two SNS topics by severity; 12+ CloudWatch alarms; RDS event subscription; a log metric filter for application errors; a CloudWatch dashboard laid out in triage order |
+| **Operations** | Two SNS topics by severity; 15 CloudWatch alarms; RDS event subscription; a log metric filter for application errors; a CloudWatch dashboard laid out in triage order |
 | **Foundation** (`bootstrap/`) | S3 state bucket with KMS, versioning and a TLS-only policy; GitHub Actions OIDC provider; CI plan and apply roles; the workload permissions boundary |
 
 ---
@@ -151,10 +151,16 @@ no route to the internet at all.
 │   ├── prod/                   backend + provider + tfvars + one module call
 │   └── staging/                same code, smaller and cheaper
 ├── docs/
-│   ├── architecture.md         Diagrams and traffic flow
-│   ├── discussion-questions.md Answers to the eight questions in the brief
-│   └── improvements.md         What I would add next, and why
-└── .github/workflows/          Plan on PR, apply from a protected environment
+│   ├── requirements-coverage.md Audit against the brief, with file references
+│   ├── pipeline.md              AWS/GitHub OIDC, scanning, approval gates, drift
+│   ├── architecture.md          Diagrams and traffic flow
+│   ├── discussion-questions.md  Answers to the eight questions in the brief
+│   └── improvements.md          What I would add next, and why
+└── .github/
+    ├── CODEOWNERS               Review requirements per path
+    └── workflows/
+        ├── terraform.yml        CI on PR; CD to staging then gated production
+        └── drift.yml            Scheduled plan; opens an issue on drift
 ```
 
 Every module has its own `README.md` covering its decisions and its cost dials.
@@ -547,6 +553,61 @@ What I would *not* cut: Multi-AZ, backup retention, flow logs, or per-AZ NAT in
 production. Each is cheap relative to the failure it prevents. Full reasoning in
 [docs/discussion-questions.md](docs/discussion-questions.md).
 
+### Are these the right SKUs?
+
+The sizes in tfvars are **starting points chosen from a specification, not from
+measurements**, and they should be treated as provisional until there is load-test
+data. What each choice is actually trading:
+
+| Component | Chosen | Why not smaller | Why not larger |
+|---|---|---|---|
+| RDS `db.m7g.large` (2 vCPU / 8 GiB) | prod | `db.t4g.*` is burstable: exhausting CPU credits drops the instance to baseline and presents as sudden unexplained latency with no traffic change. That is a bad failure mode for a payments write path. | 2 vCPU is ample for a platform "starting small". Scale up on the triggers below, not pre-emptively. |
+| Fargate 1 vCPU / 2 GiB × 3 | prod | Below ~0.5 vCPU, JVM/Node startup and GC contend with request serving. 3 tasks across 2 AZs means losing an AZ still leaves one serving. | Horizontal beats vertical here — more small tasks give better failure granularity and finer autoscaling steps. |
+| `db.t4g.small` / 0.5 vCPU tasks | staging | Cheaper would stop exercising rolling deploys and cross-AZ balancing. | Staging exists to be cheap. |
+
+**`db.t4g.large` in unlimited mode is a legitimate ~50% cheaper alternative for
+production** and I would put it on the table in a real conversation. It is not the
+default here because it trades a predictable cost for an unpredictable latency
+cliff, and for merchant traffic I would rather pay for the predictability. If the
+team accepts it, the `<prefix>-rds-cpu-credits-low` alarm now fires automatically
+for any `db.t*` class — that guard exists precisely so the cheaper option is
+monitorable rather than a silent risk.
+
+**Right-size on triggers, not on a calendar:**
+
+| Signal | Action |
+|---|---|
+| RDS CPU sustained > 70% at expected peak | Next instance size up, or find the query in Performance Insights first |
+| `FreeableMemory` trending toward 10% | Size up — PostgreSQL will start spilling to disk |
+| `DatabaseConnections` > 80% of max | Add RDS Proxy before adding instance size |
+| Fargate CPU consistently < 30% at peak | Reduce `task_cpu` before reducing task count |
+| `<prefix>-ecs-at-max-capacity` firing | Raise `max_capacity` — **and check the Fargate vCPU quota below** |
+
+### Scalability limits, and the one that will bite first
+
+| Layer | Scales by | Real ceiling |
+|---|---|---|
+| ALB | automatic | none in practice; pre-warm only for instant order-of-magnitude spikes |
+| Fargate tasks | autoscaling, 3 → 12 | **the account's Fargate vCPU service quota**, not `max_capacity` |
+| RDS writes | vertical only | instance size. Beyond that: read replicas, then partitioning |
+| RDS connections | — | `max_connections`, hit long before CPU. This is the actual first ceiling |
+| Subnet IPs | `/20` per subnet | ~4,091 addresses; `awsvpc` gives each task its own ENI and therefore one IP |
+| NAT gateway | automatic | 55,000 concurrent connections *per destination*; `ErrorPortAllocation` alarms on it |
+
+**The Fargate quota is the trap.** New AWS accounts have a low default On-Demand
+Fargate vCPU quota, and production's `max_capacity = 12` at 1 vCPU per task can
+exceed it. Autoscaling would then fail to place tasks during exactly the traffic
+spike it exists to absorb — and the failure appears as ECS service events, not as
+a metric anyone is watching. **Request a quota increase before launch**; it is a
+support ticket with a lead time, not a config change. This is why the
+`<prefix>-ecs-at-max-capacity` alarm was added.
+
+**Connection exhaustion is the ceiling before CPU.** 12 tasks × a pool of 20 is
+240 connections. `db.m7g.large` allows roughly 850, so there is headroom now — but
+the margin shrinks with every task added, and exhaustion presents to users as a
+hard failure rather than as slowness. RDS Proxy is item 3 in
+[docs/improvements.md](docs/improvements.md) for this reason.
+
 ---
 
 ## Production readiness
@@ -645,15 +706,25 @@ what it costs.
 ## Verification
 
 Not applied to AWS — the brief does not require it. Everything that *can* be
-checked without an account has been:
+checked without an account has been, and the security scanners were **actually
+run**, not merely wired into CI:
 
-```
-terraform fmt -check -recursive     clean across all 9 directories
-terraform validate                  passes in bootstrap, all 6 modules,
-                                    and both environments
-terraform graph                      builds; 134 nodes / 193 edges
-dependency cycle check               topological sort completes — acyclic
-```
+| Check | Result |
+|---|---|
+| `terraform fmt -check -recursive` | clean, 9 directories |
+| `terraform validate` | passes in bootstrap, all 6 modules, both environments |
+| Dependency graph | 134 nodes / 193 edges; topological sort completes — **acyclic** |
+| Tag coverage vs AWS provider schema | **81 of 81** taggable resources tagged |
+| gitleaks — full git history *and* working tree | clean |
+| Trivy — HIGH/CRITICAL | clean, with 2 suppressions carrying reasons and expiry dates |
+| Checkov | 463 passed / 35 failed → all 20 triaged; **1 real defect fixed**, 18 documented skips; gate now clean |
+
+**The Checkov run earned its keep.** It found that the CI apply role could call
+`iam:PassRole`, `iam:UpdateAssumeRolePolicy` and `iam:PutRolePermissionsBoundary`
+on `"*"` — each independently sufficient to escalate to administrator. All three
+are now scoped to a name pattern, with `PassRole` further constrained by
+`iam:PassedToService`. Full detail in
+[docs/requirements-coverage.md](docs/requirements-coverage.md#the-iam-finding-in-full).
 
 The graph check matters because of the deliberate two-way wiring between the
 compute and database modules: ECS needs the database endpoint and secret ARNs,
@@ -662,12 +733,19 @@ resolve at the resource level rather than the module level, and it is the kind o
 thing that works right up until it does not — so it is verified rather than
 assumed.
 
-**Not verified:** anything requiring an AWS API call. Instance class availability in
-the region, ACM certificate validity, Fargate CPU/memory pairing acceptance, IAM
-policy evaluation, and whether the ALB log-delivery principal is correct for the
-chosen region are all `terraform plan`-or-later concerns. `tflint` with
-`deep_check` and a real plan against a sandbox account are the next gates; both are
-wired into CI.
+**Not verified:** anything requiring an AWS API call — instance class availability
+in the region, ACM certificate validity, Fargate CPU/memory pairing acceptance,
+IAM policy *evaluation* (a policy can be valid and still deny what is needed), and
+whether the ALB log-delivery principal is right for the chosen region.
+
+The likeliest first failure is a **service quota**, not a syntax error: the default
+Fargate On-Demand vCPU quota on a new account can be lower than production's
+`max_capacity = 12`, which would make autoscaling fail to place tasks during
+exactly the spike it exists to absorb. That needs a quota increase request with a
+lead time — see [Scalability limits](#scalability-limits-and-the-one-that-will-bite-first).
+
+`tflint` with `deep_check` and a real plan against a sandbox account are the next
+gates; both are wired into CI.
 
 ---
 
@@ -675,6 +753,8 @@ wired into CI.
 
 | Document | Contents |
 |---|---|
+| [docs/requirements-coverage.md](docs/requirements-coverage.md) | Line-by-line audit against the brief, with file references and honest status |
+| [docs/pipeline.md](docs/pipeline.md) | **How AWS and GitHub authenticate**, the scanning layers, the two-person production gate, drift prevention |
 | [docs/architecture.md](docs/architecture.md) | ASCII and Mermaid diagrams, request walkthrough, failure modes |
 | [docs/discussion-questions.md](docs/discussion-questions.md) | The eight questions from the brief, answered |
 | [docs/improvements.md](docs/improvements.md) | What I would add next, prioritised, with reasoning |

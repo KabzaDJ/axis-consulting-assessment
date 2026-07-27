@@ -57,6 +57,12 @@ variable "ecs_min_running_tasks" {
   default     = 2
 }
 
+variable "ecs_max_running_tasks" {
+  description = "The service's autoscaling maximum. Used to alarm when the service is pinned at its ceiling, which is the point at which autoscaling has stopped being a safety net."
+  type        = number
+  default     = 10
+}
+
 variable "container_insights_enabled" {
   description = "Whether Container Insights is enabled on the cluster. RunningTaskCount is only published in the ECS/ContainerInsights namespace, so the task-count alarm is skipped without it."
   type        = bool
@@ -71,6 +77,12 @@ variable "db_instance_id" {
 variable "db_allocated_storage_gb" {
   description = "Allocated storage in GiB. Used to derive the free-storage alarm threshold as a percentage rather than a fixed byte count that goes stale after every resize."
   type        = number
+}
+
+variable "db_instance_class" {
+  description = "RDS instance class. Used only to decide whether the burstable CPU-credit alarm applies; t-family instances have a credit balance that non-burstable classes do not publish."
+  type        = string
+  default     = "db.t4g.medium"
 }
 
 variable "db_instance_memory_gb" {

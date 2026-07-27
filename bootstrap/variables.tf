@@ -79,8 +79,46 @@ variable "github_apply_environments" {
   default     = ["prod"]
 }
 
+variable "workload_iam_name_patterns" {
+  description = "Name patterns for the IAM roles, policies and instance profiles the apply role may manage. Supports wildcards. Confines iam:PassRole, iam:UpdateAssumeRolePolicy and iam:PutRolePermissionsBoundary to resources this pipeline created -- each of those on \"*\" is on its own enough to escalate to administrator. Must cover every environment's name_prefix."
+  type        = list(string)
+  default     = ["merchant-platform-*"]
+
+  validation {
+    condition     = length(var.workload_iam_name_patterns) > 0
+    error_message = "Provide at least one pattern; an empty list would deny the apply role all IAM management."
+  }
+
+  validation {
+    condition     = !contains(var.workload_iam_name_patterns, "*")
+    error_message = "A bare \"*\" defeats the purpose of this variable. Use a prefix such as \"merchant-platform-*\"."
+  }
+}
+
 variable "ci_managed_regions" {
   description = "Regions the CI apply role may operate in. Enforced with an aws:RequestedRegion condition so a compromised workflow cannot spin up resources in an unmonitored region."
+  type        = list(string)
+  default     = []
+}
+
+# ---------------------------------------------------------------------------
+# Drift prevention
+# ---------------------------------------------------------------------------
+
+variable "create_console_mutation_guardrail" {
+  description = "Create the IAM policy that denies mutating infrastructure API calls to principals other than the Terraform apply role. The same document is also exported as SCP-ready JSON, which is the stronger enforcement point."
+  type        = bool
+  default     = true
+}
+
+variable "guardrail_attach_role_names" {
+  description = "Existing IAM role names to attach the guardrail policy to -- typically the human/SSO roles that have console access. Left empty by default because those roles are usually owned by an identity stack outside this repository; attaching to a role this stack does not manage would fail on a role that does not exist yet."
+  type        = list(string)
+  default     = []
+}
+
+variable "break_glass_principal_arns" {
+  description = "Principals exempt from the console mutation guardrail, in addition to the Terraform apply role. Every entry here can bypass the control, so keep the list short, review it, and alarm on its use in CloudTrail. Supports ArnLike wildcards."
   type        = list(string)
   default     = []
 }

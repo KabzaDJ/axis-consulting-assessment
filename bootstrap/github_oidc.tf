@@ -26,6 +26,29 @@ locals {
   # Regions the apply role may touch. Defaults to the bootstrap region when the
   # caller does not pin an explicit list.
   ci_regions = length(var.ci_managed_regions) > 0 ? var.ci_managed_regions : [var.aws_region]
+
+  # IAM resources the apply role is allowed to manage, derived from the naming
+  # patterns the platform modules use. Every role, policy and instance profile
+  # they create is prefixed "<project>-<environment>-", so a pattern scope is
+  # both tight and stable.
+  #
+  # Scoping matters more here than anywhere else in this policy: iam:PassRole,
+  # iam:UpdateAssumeRolePolicy and iam:PutRolePermissionsBoundary on "*" are
+  # each sufficient on their own to escalate to administrator.
+  workload_role_arns = [
+    for p in var.workload_iam_name_patterns :
+    "arn:${local.partition}:iam::${local.account_id}:role/${p}"
+  ]
+
+  workload_policy_arns = [
+    for p in var.workload_iam_name_patterns :
+    "arn:${local.partition}:iam::${local.account_id}:policy/${p}"
+  ]
+
+  workload_instance_profile_arns = [
+    for p in var.workload_iam_name_patterns :
+    "arn:${local.partition}:iam::${local.account_id}:instance-profile/${p}"
+  ]
 }
 
 resource "aws_iam_openid_connect_provider" "github" {
@@ -42,6 +65,11 @@ resource "aws_iam_openid_connect_provider" "github" {
     "6938fd4d98bab03faadb97b34396831e3780aea1",
     "1c58a3a8518e8759bf075b76b750d4f2df264fcd",
   ]
+
+  tags = {
+    Name      = "github-actions-oidc"
+    Component = "ci-identity"
+  }
 }
 
 # ---------------------------------------------------------------------------
@@ -88,6 +116,11 @@ resource "aws_iam_policy" "state_access" {
   name        = "terraform-ci-state-access"
   description = "Read/write Terraform state objects and use the state KMS key"
   policy      = data.aws_iam_policy_document.state_access.json
+
+  tags = {
+    Name      = "terraform-ci-state-access"
+    Component = "ci-identity"
+  }
 }
 
 # ---------------------------------------------------------------------------
@@ -132,6 +165,12 @@ resource "aws_iam_role" "plan" {
   description          = "Read-only role used by GitHub Actions to run terraform plan on pull requests"
   assume_role_policy   = one(data.aws_iam_policy_document.plan_trust[*].json)
   max_session_duration = 3600
+
+  tags = {
+    Name      = "terraform-ci-plan"
+    Component = "ci-identity"
+    Privilege = "read-only"
+  }
 }
 
 resource "aws_iam_role_policy_attachment" "plan_readonly" {
@@ -254,6 +293,11 @@ resource "aws_iam_policy" "workload_boundary" {
   name        = "workload-permissions-boundary"
   description = "Ceiling on what any Terraform-created workload role can do"
   policy      = data.aws_iam_policy_document.workload_boundary.json
+
+  tags = {
+    Name      = "workload-permissions-boundary"
+    Component = "iam-guardrail"
+  }
 }
 
 # ---------------------------------------------------------------------------
@@ -296,6 +340,12 @@ resource "aws_iam_role" "apply" {
   description          = "Role used by GitHub Actions to apply infrastructure changes from a protected environment"
   assume_role_policy   = one(data.aws_iam_policy_document.apply_trust[*].json)
   max_session_duration = 3600
+
+  tags = {
+    Name      = "terraform-ci-apply"
+    Component = "ci-identity"
+    Privilege = "mutating"
+  }
 }
 
 resource "aws_iam_role_policy_attachment" "apply_state" {
@@ -352,11 +402,34 @@ data "aws_iam_policy_document" "apply_infrastructure" {
       "iam:List*",
       "iam:Tag*",
       "iam:Untag*",
-      "iam:PassRole",
       "sts:GetCallerIdentity",
       "tag:Get*",
     ]
     resources = ["*"]
+  }
+
+  # PassRole is separated out and scoped, because `iam:PassRole` on "*" is one
+  # of the most direct privilege escalation paths in AWS: hand an existing
+  # administrator role to a service you control and inherit its permissions.
+  # Restricted to roles matching the workload naming pattern, and further to the
+  # services those roles are actually built for.
+  statement {
+    sid       = "PassWorkloadRolesToTheirServices"
+    effect    = "Allow"
+    actions   = ["iam:PassRole"]
+    resources = local.workload_role_arns
+
+    condition {
+      test     = "StringEquals"
+      variable = "iam:PassedToService"
+      values = [
+        "ecs-tasks.amazonaws.com",
+        "ecs.amazonaws.com",
+        "monitoring.rds.amazonaws.com",
+        "vpc-flow-logs.amazonaws.com",
+        "application-autoscaling.amazonaws.com",
+      ]
+    }
   }
 
   statement {
@@ -381,7 +454,14 @@ data "aws_iam_policy_document" "apply_infrastructure" {
     }
   }
 
-  # Workload roles may be created only with the boundary attached.
+  # Workload roles may be created, and have their boundary set, only when that
+  # boundary is the workload boundary.
+  #
+  # PutRolePermissionsBoundary belongs HERE rather than in the lifecycle
+  # statement below. Unconditioned, it would undo the whole scheme: create a
+  # role with the correct boundary, then swap the boundary for a permissive
+  # policy. The condition makes the boundary the only boundary this role can
+  # ever set.
   statement {
     sid    = "ManageBoundedWorkloadRoles"
     effect = "Allow"
@@ -389,8 +469,9 @@ data "aws_iam_policy_document" "apply_infrastructure" {
       "iam:CreateRole",
       "iam:PutRolePolicy",
       "iam:AttachRolePolicy",
+      "iam:PutRolePermissionsBoundary",
     ]
-    resources = ["*"]
+    resources = local.workload_role_arns
 
     condition {
       test     = "StringEquals"
@@ -399,25 +480,37 @@ data "aws_iam_policy_document" "apply_infrastructure" {
     }
   }
 
+  # Scoped to the workload naming pattern rather than "*". UpdateAssumeRolePolicy
+  # on any role is an escalation path in its own right -- rewrite the trust
+  # policy of a privileged role to trust you, then assume it. Confining these
+  # actions to roles this pipeline created closes that.
   statement {
-    sid    = "ManageRoleLifecycle"
+    sid    = "ManageWorkloadRoleLifecycle"
     effect = "Allow"
     actions = [
       "iam:DeleteRole",
       "iam:DeleteRolePolicy",
       "iam:DetachRolePolicy",
       "iam:UpdateAssumeRolePolicy",
-      "iam:CreatePolicy",
-      "iam:DeletePolicy",
-      "iam:CreatePolicyVersion",
-      "iam:DeletePolicyVersion",
-      "iam:PutRolePermissionsBoundary",
+      "iam:DeleteRolePermissionsBoundary",
       "iam:CreateInstanceProfile",
       "iam:DeleteInstanceProfile",
       "iam:AddRoleToInstanceProfile",
       "iam:RemoveRoleFromInstanceProfile",
     ]
-    resources = ["*"]
+    resources = concat(local.workload_role_arns, local.workload_instance_profile_arns)
+  }
+
+  statement {
+    sid    = "ManageWorkloadCustomerPolicies"
+    effect = "Allow"
+    actions = [
+      "iam:CreatePolicy",
+      "iam:DeletePolicy",
+      "iam:CreatePolicyVersion",
+      "iam:DeletePolicyVersion",
+    ]
+    resources = local.workload_policy_arns
   }
 }
 
@@ -427,6 +520,11 @@ resource "aws_iam_policy" "apply_infrastructure" {
   name        = "terraform-ci-apply-infrastructure"
   description = "Service- and region-scoped permissions for the Terraform apply role"
   policy      = data.aws_iam_policy_document.apply_infrastructure.json
+
+  tags = {
+    Name      = "terraform-ci-apply-infrastructure"
+    Component = "ci-identity"
+  }
 }
 
 resource "aws_iam_role_policy_attachment" "apply_infrastructure" {

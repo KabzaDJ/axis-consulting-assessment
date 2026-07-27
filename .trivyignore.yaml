@@ -1,0 +1,33 @@
+# Trivy suppressions.
+#
+# Every entry needs a reason and an expiry. The expiry is the important part:
+# a suppression without one becomes permanent, and the reason it was added stops
+# being true long before anyone notices. On expiry the finding reappears and has
+# to be re-justified.
+#
+# This file is deliberately short. If it grows, that is a signal the gate is
+# mis-tuned rather than that the code needs more exceptions.
+
+misconfigurations:
+  - id: AVD-AWS-0053
+    paths:
+      - "modules/alb/main.tf"
+    statement: >-
+      Internet-facing load balancer is the requirement, not a mistake: this is
+      the merchant-facing entry point and requirement 5 of the brief. It is the
+      only component with a public address. Mitigations are TLS-only listeners,
+      a WAFv2 web ACL, strictest desync mitigation, invalid-header dropping, and
+      a security group limited to 443/80. The `internal` variable exists on the
+      module for internal reuse.
+    expired_at: 2026-12-31
+
+  - id: AVD-AWS-0132
+    paths:
+      - "modules/alb/access_logs.tf"
+    statement: >-
+      The ALB access log bucket uses SSE-S3 (AES256) rather than the platform
+      CMK because ALB access log delivery does not support buckets encrypted
+      with a customer-managed key -- log delivery silently fails. Data is still
+      encrypted at rest with an AWS-managed key. Revisit if AWS adds CMK support
+      for ALB log delivery. Every other data store in this repository uses a CMK.
+    expired_at: 2026-12-31

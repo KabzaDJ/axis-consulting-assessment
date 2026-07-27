@@ -1,0 +1,113 @@
+# Checkov configuration.
+#
+# Run as a BLOCKING gate alongside Trivy. Two scanners are used deliberately:
+# their rule sets overlap but are not identical, and the disagreements are
+# usually the interesting findings. Checkov's graph checks (CKV2_*) in
+# particular catch relationships between resources that single-resource rules
+# miss.
+#
+# Baseline at the time of writing: 463 passed, 35 failed across 20 checks.
+# Every one of those 20 was triaged. One was a genuine defect and was FIXED --
+# the apply role could call iam:PassRole, iam:UpdateAssumeRolePolicy and
+# iam:PutRolePermissionsBoundary on "*", each of which is on its own enough to
+# escalate to administrator. Those are now scoped to a name pattern. The rest
+# are skipped below, each with its reason.
+#
+# Rule for adding to this list: a skip needs a reason that would survive being
+# read aloud in a security review. "It was noisy" is not one.
+
+directory:
+  - .
+
+framework:
+  - terraform
+
+quiet: true
+compact: true
+
+# Skipping the check globally rather than per-resource. Checkov supports inline
+# `#checkov:skip=` comments, which are more precise; they are avoided here so
+# that the full set of accepted findings is visible in one reviewable file
+# rather than scattered across the codebase.
+skip-check:
+  # ---------------------------------------------------------------------
+  # Cannot be resolved by static analysis (values come from variables that
+  # are set correctly). Verified by reading the code, not assumed.
+  # ---------------------------------------------------------------------
+  - CKV_AWS_150 # ALB deletion protection: set from var.enable_deletion_protection,
+    # default true, and enforced for production by a precondition
+    # in modules/platform/main.tf.
+  - CKV_AWS_65 # ECS Container Insights: set from var.enable_container_insights,
+    # default true. Checkov cannot follow the ternary.
+  - CKV2_AWS_31 # WAF logging: aws_wafv2_web_acl_logging_configuration exists in
+    # modules/alb/waf.tf. Checkov misses it because both the web
+    # ACL and the logging config are count-gated on enable_waf.
+  - CKV_AWS_192 # Log4j / CVE-2021-44228: AWSManagedRulesKnownBadInputsRuleSet,
+  - CKV2_AWS_76 # which contains the Log4JRCE rule, IS attached. Both checks miss
+    # it because the rule groups are attached via a dynamic block.
+  - CKV2_AWS_5 # "security group attached to a resource": the flagged group is
+    # the VPC interface endpoint SG, attached to aws_vpc_endpoint
+    # .interface. Both are gated on enable_interface_endpoints.
+
+  # ---------------------------------------------------------------------
+  # Deliberate design decisions, documented in the module READMEs.
+  # ---------------------------------------------------------------------
+  - CKV_AWS_145 # ALB access log bucket uses SSE-S3, not a CMK. ALB access log
+  - CKV_AWS_21 # delivery does not support customer-managed keys, and log
+    # delivery fails silently if you try. Versioning is off for the
+    # same bucket because log objects are written once and never
+    # modified. See modules/alb/README.md.
+  - CKV_AWS_18 # S3 server access logging on the state and ALB log buckets.
+    # CloudTrail S3 data events are the better control -- they
+    # record the caller identity, which access logs do not -- and
+    # belong in the org-level security baseline.
+  - CKV_AWS_144 # S3 cross-region replication. Not required for ALB access logs.
+    # It IS worth having for the Terraform state bucket and is
+    # listed in docs/improvements.md; the bucket is versioned with
+    # 90 days of history in the meantime.
+  - CKV2_AWS_62 # S3 event notifications. Nothing consumes bucket events; adding
+    # a notification with no subscriber is not a control.
+  - CKV_AWS_338 # CloudWatch retention >= 1 year. Application logs are 30 days
+    # and flow logs 90 -- a deliberate cost decision at this scale.
+    # The ECS Exec audit log, which is the one with an audit
+    # obligation, IS retained for 365 days. Revisit against the
+    # actual regulatory requirement once PCI scope is confirmed.
+  - CKV_AWS_352 # NACL rule allowing all ports: the database-subnet-to-database-
+    # subnet rule in modules/network/network_acl.tf, needed for
+    # Multi-AZ synchronous replication. RDS does not document a
+    # stable port range for it, so narrowing this risks breaking
+    # failover. Scope is two private subnets with no internet route.
+
+  # ---------------------------------------------------------------------
+  # Known gap, tracked, with an owner.
+  # ---------------------------------------------------------------------
+  - CKV2_AWS_57 # Secrets Manager automatic rotation on the APPLICATION database
+    # secret. Correct finding and a real gap -- it independently
+    # confirms the risk recorded in docs/discussion-questions.md.
+    # The RDS master secret does rotate (AWS-managed). Automating
+    # the application secret needs a VPC-attached rotation Lambda
+    # with alternating users; it is item 7 in docs/improvements.md.
+    # The groundwork is in place: ignore_changes on the secret
+    # version, and an AWS-compatible secret shape.
+
+  # ---------------------------------------------------------------------
+  # IAM wildcards. Reviewed individually; the ones that were actually
+  # exploitable have been fixed rather than skipped.
+  # ---------------------------------------------------------------------
+  - CKV_AWS_107 # Flagged on aws_iam_policy_document.workload_boundary. A
+  - CKV_AWS_108 # permissions BOUNDARY is a ceiling, not a grant -- its Allow
+    # statements give nobody anything, they cap what an attached
+    # role can do. Checkov analyses it as if it were a grant.
+  - CKV_AWS_110 # Flagged on the apply role for iam:CreateRole. That is
+    # conditioned on iam:PermissionsBoundary equalling the workload
+    # boundary, which is precisely the mitigation for this class of
+    # escalation; Checkov does not evaluate policy conditions.
+  - CKV_AWS_356 # "*" as a resource. Remaining instances are the ones that
+  - CKV_AWS_109 # cannot be scoped: ecr:GetAuthorizationToken (a token request
+  - CKV_AWS_111 # that takes no resource), the four ssmmessages channel actions
+    # (the channel does not exist until opened), and the apply
+    # role's Create* calls (the ARN does not exist yet). Those are
+    # constrained instead by aws:RequestedRegion, by service, and
+    # by the explicit denies in apply_guardrails. Every IAM action
+    # that COULD be resource-scoped now is -- see the
+    # workload_iam_name_patterns variable.
