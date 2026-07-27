@@ -108,8 +108,16 @@ compute = {
   wait_for_steady_state = true
 
   enable_container_insights = true
-  enable_execute_command    = true
-  readonly_root_filesystem  = true
+
+  # ECS Exec and a read-only root filesystem are mutually exclusive: AWS does
+  # not support the SSM agent on a read-only filesystem, and setting both
+  # produces a task whose ExecuteCommandAgent never starts. Production keeps the
+  # hardened filesystem, which means getting a shell here is a deliberate act --
+  # flip this to true, open a PR, get two approvals, deploy. That is a feature,
+  # not a limitation: shell access to production leaves a git trail.
+  # For routine diagnosis use logs, metrics and Performance Insights.
+  enable_execute_command   = false
+  readonly_root_filesystem = true
 
   log_retention_days      = 30
   exec_log_retention_days = 365

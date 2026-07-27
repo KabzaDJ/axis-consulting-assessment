@@ -52,6 +52,14 @@ locals {
   )
 }
 
+# Snapshot identifiers must be unique within the account and region, and a
+# deleted snapshot's name is not immediately reusable. A fixed name means the
+# second destroy-and-recreate of an environment fails at the worst possible
+# moment -- during a teardown, when the snapshot is the only copy of the data.
+resource "random_id" "final_snapshot" {
+  byte_length = 4
+}
+
 resource "aws_db_subnet_group" "this" {
   name        = "${var.name_prefix}-db"
   description = "Private database subnets for ${var.name_prefix}"
@@ -226,7 +234,7 @@ resource "aws_db_instance" "this" {
   # an unencrypted snapshot of an encrypted volume would be a hole in it.
   deletion_protection       = var.deletion_protection
   skip_final_snapshot       = var.skip_final_snapshot
-  final_snapshot_identifier = var.skip_final_snapshot ? null : "${var.name_prefix}-postgres-final"
+  final_snapshot_identifier = var.skip_final_snapshot ? null : "${var.name_prefix}-postgres-final-${random_id.final_snapshot.hex}"
 
   auto_minor_version_upgrade  = var.auto_minor_version_upgrade
   allow_major_version_upgrade = var.allow_major_version_upgrade

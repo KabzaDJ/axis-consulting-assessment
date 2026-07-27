@@ -265,9 +265,23 @@ variable "enable_container_insights" {
 }
 
 variable "enable_execute_command" {
-  description = "Allow ECS Exec. This is the replacement for SSH: an authenticated, IAM-authorised, fully audited shell into a running task, with no open port and no key material. Every session is logged to CloudWatch."
+  description = "Allow ECS Exec: an authenticated, IAM-authorised, audited shell into a running task, with no open port and no key material. MUTUALLY EXCLUSIVE with readonly_root_filesystem -- AWS documents that the SSM agent must be able to write to the container filesystem, so ECS Exec is not supported on a read-only root filesystem. Note also that exec sessions run as root regardless of container_user."
   type        = bool
-  default     = true
+  default     = false
+
+  # AWS, "Monitor Amazon ECS containers with ECS Exec" > Considerations:
+  #   "The SSM agent requires that the container file system can be written to
+  #    in order to create the required directories and files. Therefore, making
+  #    the root file system read-only using the readonlyRootFilesystem task
+  #    definition parameter, or any other method, isn't supported."
+  #
+  # Setting both would produce a task that starts but whose ExecuteCommandAgent
+  # never reaches RUNNING -- a silent failure discovered at the moment someone
+  # needs a shell. Failing the plan is much better than failing the incident.
+  validation {
+    condition     = !(var.enable_execute_command && var.readonly_root_filesystem)
+    error_message = "enable_execute_command and readonly_root_filesystem cannot both be true: AWS does not support ECS Exec on a read-only root filesystem. Choose one -- keep the read-only filesystem and get shell access by flipping compute.enable_execute_command in tfvars (a reviewed, approved change), or set compute.readonly_root_filesystem = false to keep exec permanently available."
+  }
 }
 
 variable "log_retention_days" {

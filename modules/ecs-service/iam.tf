@@ -185,6 +185,32 @@ data "aws_iam_policy_document" "task_exec_channel" {
     ]
     resources = [var.kms_key_arn]
   }
+
+  # Required by the *task* role, not the execution role, when the cluster is
+  # configured with logging = OVERRIDE to a CloudWatch log group. Without these
+  # the session still opens but nothing is recorded -- which is the worst
+  # outcome, because the audit trail is the entire justification for allowing
+  # shell access to production at all.
+  #
+  # DescribeLogGroups cannot be resource-scoped: it is a list operation, and AWS
+  # documents it against "*" for exactly this purpose.
+  statement {
+    sid       = "DiscoverExecAuditLogGroup"
+    effect    = "Allow"
+    actions   = ["logs:DescribeLogGroups"]
+    resources = ["*"]
+  }
+
+  statement {
+    sid    = "WriteExecAuditLog"
+    effect = "Allow"
+    actions = [
+      "logs:CreateLogStream",
+      "logs:DescribeLogStreams",
+      "logs:PutLogEvents",
+    ]
+    resources = ["${aws_cloudwatch_log_group.exec.arn}:*"]
+  }
 }
 
 resource "aws_iam_role_policy" "task_exec_channel" {

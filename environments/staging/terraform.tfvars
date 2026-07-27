@@ -13,14 +13,24 @@
 #   - WAF in Count mode                 tunes the rules before they hit prod
 # ---------------------------------------------------------------------------
 
-aws_region     = "eu-west-1"
-aws_account_id = "222222222222" # REPLACE: the staging account
+aws_region = "eu-west-1"
+# Single account for both environments, matching the model documented in the
+# root README. The two environments are separated by VPC, state key, KMS keys
+# and IAM -- not by account. Using a different account ID here without also
+# adding provider assume_role blocks and cross-account bucket/KMS policies would
+# be incoherent: the state bucket lives in this account, so staging could not
+# read its own state.
+#
+# For the multi-account target (state and CI roles in a management account,
+# assume_role into each workload account) see "Environment separation" in the
+# root README.
+aws_account_id = "111111111111" # REPLACE: the account both environments use
 
 owner       = "platform-engineering"
 cost_centre = "ENG-001"
 repository  = "KabzaDJ/axis-consulting-assessment"
 
-iam_permissions_boundary_arn = "arn:aws:iam::222222222222:policy/workload-permissions-boundary" # REPLACE
+iam_permissions_boundary_arn = "arn:aws:iam::111111111111:policy/workload-permissions-boundary" # REPLACE
 
 network = {
   # Non-overlapping with production (10.20.0.0/16) so the two can be peered or
@@ -46,7 +56,7 @@ network = {
 }
 
 load_balancer = {
-  certificate_arn = "arn:aws:acm:eu-west-1:222222222222:certificate/00000000-0000-0000-0000-000000000000" # REPLACE
+  certificate_arn = "arn:aws:acm:eu-west-1:111111111111:certificate/00000000-0000-0000-0000-000000000000" # REPLACE
 
   # Narrow this to the office and VPN ranges. Staging often holds copied
   # production-shaped data and has no business being reachable from anywhere.
@@ -68,7 +78,7 @@ load_balancer = {
 }
 
 compute = {
-  container_image = "222222222222.dkr.ecr.eu-west-1.amazonaws.com/merchant-platform:0.1.0" # REPLACE
+  container_image = "111111111111.dkr.ecr.eu-west-1.amazonaws.com/merchant-platform:0.1.0" # REPLACE
 
   container_port = 8080
 
@@ -99,13 +109,19 @@ compute = {
   # RunningTaskCount alarm depends on it and task-level metrics are how a
   # sizing question gets answered before production.
   enable_container_insights = true
-  enable_execute_command    = true
-  readonly_root_filesystem  = true
+
+  # The inverse of production, deliberately. Staging is where engineers debug,
+  # so ECS Exec is permanently available and the root filesystem is therefore
+  # writable. This is a named, security-relevant difference from production:
+  # staging does NOT validate the read-only-filesystem hardening. The image also
+  # needs `script` and `cat` present for session logs to upload.
+  enable_execute_command   = true
+  readonly_root_filesystem = false
 
   log_retention_days      = 7  # COST
   exec_log_retention_days = 30 # COST: no production audit obligation here
 
-  ecr_repository_arns = ["arn:aws:ecr:eu-west-1:222222222222:repository/merchant-platform"] # REPLACE
+  ecr_repository_arns = ["arn:aws:ecr:eu-west-1:111111111111:repository/merchant-platform"] # REPLACE
 
   environment_variables = {
     LOG_LEVEL   = "debug" # verbose in staging, info in production

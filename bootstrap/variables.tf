@@ -101,6 +101,22 @@ variable "ci_managed_regions" {
   default     = []
 }
 
+variable "plan_readable_secret_arn_patterns" {
+  description = "Secret ARN patterns the plan role is NOT denied from reading. Terraform refreshes aws_secretsmanager_secret_version during plan, which calls GetSecretValue, so a blanket deny makes every plan fail. Keep this to the platform's own secrets: anything outside these patterns stays denied. Note this grants no new access in practice -- the plan role can already read the same values out of Terraform state."
+  type        = list(string)
+  default     = ["arn:aws:secretsmanager:*:*:secret:merchant-platform/*"]
+
+  validation {
+    condition     = length(var.plan_readable_secret_arn_patterns) > 0
+    error_message = "Provide at least one pattern. An empty list makes the deny apply to every secret, which breaks terraform plan on refresh."
+  }
+
+  validation {
+    condition     = !contains(var.plan_readable_secret_arn_patterns, "*")
+    error_message = "A bare \"*\" would exempt every secret in the account from the deny, which defeats the statement entirely."
+  }
+}
+
 # ---------------------------------------------------------------------------
 # Drift prevention
 # ---------------------------------------------------------------------------

@@ -274,11 +274,16 @@ database security group has exactly one ingress rule, that no subnet in the app 
 has `map_public_ip_on_launch`, that production preconditions actually fail when
 violated. Faster than a real apply and catches regressions that `validate` cannot see.
 
-### 22. Drift detection
+### 22. Drift detection — partially delivered, finish the loop
 
-**Effort:** half a day. A scheduled `terraform plan -detailed-exitcode` reporting
-non-empty plans to the warning topic. Console changes happen; the question is whether
-you find out from a scheduled job or from a surprising plan during an incident.
+**Status:** the scheduled plan-only check already exists in
+`.github/workflows/drift.yml`; it runs each weekday and opens or updates a GitHub
+issue. What is missing is routing the same signal to the warning SNS topic, so drift
+reaches the on-call channel rather than only the repository, and a monthly report of
+how often drift occurs — a rising rate is the real signal that the guardrail is being
+worked around.
+
+**Effort:** two hours.
 
 ### 23. Multi-account with AWS Organizations
 

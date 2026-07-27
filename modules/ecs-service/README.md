@@ -45,7 +45,7 @@ forecloses it.
 
 ## What it creates
 
-- ECS cluster with Container Insights and an encrypted, audited ECS Exec channel.
+- ECS cluster with Container Insights and an encrypted, audited ECS Exec channel (off by default — see the note below on its incompatibility with a read-only root filesystem).
 - Task definition: non-root user, read-only root filesystem with an ephemeral
   `/tmp`, init process for signal handling, secrets resolved at start.
 - Service with rolling deployments and a circuit breaker that rolls back.
@@ -56,13 +56,45 @@ forecloses it.
 
 ## Security decisions
 
-**No SSH, and a real replacement.** There is no ingress rule for port 22 from any
-source. Engineers who need to inspect a running container use ECS Exec, which
-runs over SSM: authorised by IAM, encrypted with the platform CMK, and with every
-session recorded to `/aws/ecs/<prefix>/exec-audit`. That log group is retained
-for a year by default because it is the audit trail of human access to
-production. Nothing needs an open port, and there is no key material to
-distribute or rotate.
+**No SSH, and no bastion.** There is no ingress rule for port 22 from any source,
+and no key material anywhere in this design. Where shell access is needed it is
+ECS Exec over SSM: authorised by IAM, encrypted with the platform CMK, and with
+every session recorded to `/aws/ecs/<prefix>/exec-audit`, retained for a year
+because it is the audit trail of human access to production.
+
+**ECS Exec and `readonly_root_filesystem` cannot both be enabled.** AWS is
+explicit about this:
+
+> "The SSM agent requires that the container file system can be written to in
+> order to create the required directories and files. Therefore, making the root
+> file system read-only using the `readonlyRootFilesystem` task definition
+> parameter, or any other method, isn't supported."
+
+Setting both produces a task that starts normally but whose
+`ExecuteCommandAgent` never reaches `RUNNING` — a silent failure discovered at
+the exact moment somebody needs a shell during an incident. A cross-variable
+validation now rejects the combination at plan time.
+
+The two coherent choices, and what this repository picks:
+
+| | Production | Staging |
+|---|---|---|
+| `readonly_root_filesystem` | `true` | `false` |
+| `enable_execute_command` | `false` | `true` |
+| Getting a shell | flip the flag, open a PR, two approvals, deploy | immediate |
+
+Production keeps the hardened filesystem. That makes shell access to production a
+reviewed change with a git trail, which is arguably a better control than an
+always-available shell — but it is a genuine operational cost, and worth being
+honest that it trades incident-response speed for hardening. Staging runs the
+inverse so the Exec path is exercised somewhere.
+
+Two further requirements when Exec is on: the **task** role (not the execution
+role) needs `logs:DescribeLogGroups` plus `CreateLogStream`/`DescribeLogStreams`/
+`PutLogEvents` on the audit log group — without them the session opens and
+nothing is recorded, which is the worst outcome — and the image must contain
+`script` and `cat` or session logs will not upload. Note also that Exec sessions
+run as **root** regardless of `container_user`.
 
 **Secrets are references, never values.** `secret_references` maps an environment
 variable name to a Secrets Manager ARN. The ECS agent resolves it when the task

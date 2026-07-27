@@ -87,7 +87,7 @@ variable "compute" {
     health_check_grace_period = optional(number, 60)
     wait_for_steady_state     = optional(bool, true)
     enable_container_insights = optional(bool, true)
-    enable_execute_command    = optional(bool, true)
+    enable_execute_command    = optional(bool, false) # mutually exclusive with readonly_root_filesystem
     readonly_root_filesystem  = optional(bool, true)
     log_retention_days        = optional(number, 30)
     exec_log_retention_days   = optional(number, 365)

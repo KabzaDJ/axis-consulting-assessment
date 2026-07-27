@@ -202,7 +202,24 @@ data "aws_iam_policy_document" "plan_deny_data_plane" {
       "ssm:GetParameters",
       "ssm:GetParametersByPath",
     ]
-    resources = ["*"]
+
+    # NOT resources = ["*"]. Two reasons, one functional and one honest.
+    #
+    # Functional: Terraform refreshes aws_secretsmanager_secret_version during
+    # plan, and that refresh calls GetSecretValue. A blanket deny makes every
+    # plan fail on refresh -- the gate would block itself, and ignore_changes
+    # does not help because refresh happens before diffing.
+    #
+    # Honest: a blanket deny would not have bought what it appeared to. The plan
+    # role can already read Terraform state and decrypt it with the state key,
+    # and the application password is in that state. Denying the API while
+    # leaving the state path open was security theatre. The deny is therefore
+    # scoped to everything EXCEPT this platform's own secrets, which is what it
+    # was actually achieving, stated plainly.
+    #
+    # The real fix is to stop putting the password in state at all -- IAM
+    # database authentication. Tracked in docs/improvements.md.
+    not_resources = var.plan_readable_secret_arn_patterns
   }
 
   statement {

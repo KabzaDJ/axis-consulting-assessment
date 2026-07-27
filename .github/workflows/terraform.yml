@@ -117,6 +117,25 @@ jobs:
           done
           exit $failed
 
+      # Cross-variable validations (ECS Exec vs read-only filesystem, engine
+      # version vs auto-upgrade) are NOT evaluated by `terraform validate` --
+      # Terraform defers them to plan. `terraform test` with a mocked AWS
+      # provider runs a real plan with no credentials, so the guards are
+      # exercised here rather than only in the AWS-dependent plan job.
+      - name: terraform test (guard rails)
+        run: |
+          set -euo pipefail
+          failed=0
+          for dir in modules/*; do
+            [ -d "$dir/tests" ] || continue
+            echo "::group::test $dir"
+            if ! (cd "$dir" && terraform init -backend=false -input=false >/dev/null && terraform test); then
+              failed=1
+            fi
+            echo "::endgroup::"
+          done
+          exit $failed
+
       - uses: terraform-linters/setup-tflint@v6
         with:
           tflint_version: ${{ env.TFLINT_VERSION }}

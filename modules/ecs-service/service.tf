@@ -39,9 +39,12 @@ locals {
         "awslogs-group"         = aws_cloudwatch_log_group.app.name
         "awslogs-region"        = data.aws_region.current.name
         "awslogs-stream-prefix" = var.container_name
-        # Keeps multi-line stack traces as one log event instead of one event
-        # per line, which is the difference between a readable error and a
-        # scattered one.
+        # Non-blocking delivery: the container is not stalled when the log
+        # driver is backpressured, at the cost of dropping events if the buffer
+        # fills. For a request-serving process, blocking on logging is the worse
+        # failure. This does NOT combine multi-line stack traces into one event
+        # -- that needs a log router (FireLens/Fluent Bit) with a multiline
+        # parser, or structured single-line JSON from the application.
         "mode"            = "non-blocking"
         "max-buffer-size" = "4m"
       }
