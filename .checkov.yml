@@ -6,12 +6,22 @@
 # particular catch relationships between resources that single-resource rules
 # miss.
 #
-# Baseline at the time of writing: 463 passed, 35 failed across 20 checks.
-# Every one of those 20 was triaged. One was a genuine defect and was FIXED --
-# the apply role could call iam:PassRole, iam:UpdateAssumeRolePolicy and
-# iam:PutRolePermissionsBoundary on "*", each of which is on its own enough to
-# escalate to administrator. Those are now scoped to a name pattern. The rest
-# are skipped below, each with its reason.
+# Measured baseline with this file removed (checkov 3.3.8, 143 resources):
+#   462 passed, 32 failed, across 19 distinct checks.
+# With this file applied: 0 failed.
+#
+# Note when reproducing: checkov auto-discovers .checkov.yml from the directory
+# being scanned, so `checkov -d .` from the repo root already has these skips
+# applied and reports zero findings. To see the real baseline, scan a copy of
+# the tree with this file removed.
+#
+# All 19 were triaged. One was a genuine defect and was FIXED rather than
+# suppressed -- the apply role could call iam:PassRole,
+# iam:UpdateAssumeRolePolicy and iam:PutRolePermissionsBoundary on "*", each of
+# which is on its own enough to escalate to administrator. PassRole is now
+# scoped to var.workload_iam_name_patterns and further constrained by an
+# iam:PassedToService condition. The remaining 18 are skipped below, each with
+# its reason.
 #
 # Rule for adding to this list: a skip needs a reason that would survive being
 # read aloud in a security review. "It was noisy" is not one.
@@ -98,10 +108,6 @@ skip-check:
   - CKV_AWS_108 # permissions BOUNDARY is a ceiling, not a grant -- its Allow
     # statements give nobody anything, they cap what an attached
     # role can do. Checkov analyses it as if it were a grant.
-  - CKV_AWS_110 # Flagged on the apply role for iam:CreateRole. That is
-    # conditioned on iam:PermissionsBoundary equalling the workload
-    # boundary, which is precisely the mitigation for this class of
-    # escalation; Checkov does not evaluate policy conditions.
   - CKV_AWS_356 # "*" as a resource. Remaining instances are the ones that
   - CKV_AWS_109 # cannot be scoped: ecr:GetAuthorizationToken (a token request
   - CKV_AWS_111 # that takes no resource), the four ssmmessages channel actions

@@ -28,8 +28,8 @@ permissions:
   contents: read
 
 env:
-  TF_VERSION: "1.10.5"
-  TFLINT_VERSION: "v0.53.0"
+  TF_VERSION: "1.15.8"
+  TFLINT_VERSION: "v0.64.0"
   GITLEAKS_VERSION: "8.30.1"
   AWS_REGION: eu-west-1
 
@@ -63,7 +63,7 @@ jobs:
     name: secret scan
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
         with:
           fetch-depth: 0 # full history — a shallow clone defeats the point
 
@@ -90,9 +90,9 @@ jobs:
     name: format, validate, lint
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
 
-      - uses: hashicorp/setup-terraform@v3
+      - uses: hashicorp/setup-terraform@v4
         with:
           terraform_version: ${{ env.TF_VERSION }}
           terraform_wrapper: false
@@ -117,7 +117,7 @@ jobs:
           done
           exit $failed
 
-      - uses: terraform-linters/setup-tflint@v4
+      - uses: terraform-linters/setup-tflint@v6
         with:
           tflint_version: ${{ env.TFLINT_VERSION }}
 
@@ -148,12 +148,12 @@ jobs:
       contents: read
       security-events: write
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
 
       # Severity threshold (HIGH,CRITICAL) comes from trivy.yaml.
       # Suppressions, each with a reason and an expiry, from .trivyignore.yaml.
       - name: Trivy — config scan (blocking)
-        uses: aquasecurity/trivy-action@0.28.0
+        uses: aquasecurity/trivy-action@v0.36.0
         with:
           scan-type: config
           scan-ref: .
@@ -165,7 +165,7 @@ jobs:
       # has already decided pass/fail; this is for triage and history, so
       # MEDIUM and LOW are visible without blocking on them.
       - name: Trivy — SARIF report
-        uses: aquasecurity/trivy-action@0.28.0
+        uses: aquasecurity/trivy-action@v0.36.0
         if: ${{ !cancelled() }}
         with:
           scan-type: config
@@ -187,14 +187,14 @@ jobs:
           soft_fail: false
 
       - name: Upload Trivy findings
-        uses: github/codeql-action/upload-sarif@v3
+        uses: github/codeql-action/upload-sarif@v4
         if: ${{ !cancelled() }}
         with:
           sarif_file: trivy.sarif
           category: trivy-iac
 
       - name: Upload Checkov findings
-        uses: github/codeql-action/upload-sarif@v3
+        uses: github/codeql-action/upload-sarif@v4
         if: ${{ !cancelled() }}
         with:
           sarif_file: checkov.sarif
@@ -216,6 +216,16 @@ jobs:
     name: plan (${{ matrix.environment }})
     runs-on: ubuntu-latest
     needs: [secrets, static, iac-scan]
+    # Everything from here on needs a real AWS account: an OIDC role, a state
+    # bucket, a validated certificate. Until bootstrap has been applied and
+    # AWS_PLAN_ROLE_ARN is set as a repository variable, these jobs skip rather
+    # than fail. That keeps a fresh clone honest -- the checks that can be
+    # verified without AWS go green, and the ones that cannot are visibly
+    # skipped rather than faked or red for a reason unrelated to the code.
+    #
+    # A skipped `plan` also stops the chain: approve-prod requires
+    # needs.plan.result == 'success', and 'skipped' is not 'success'.
+    if: vars.AWS_PLAN_ROLE_ARN != ''
     # The real guard. Keyed on the state file, because that is the resource
     # actually being contended for -- with use_lockfile = true, `plan` takes a
     # lock too, not just `apply`. Concurrency groups are repository-scoped, so
@@ -235,15 +245,15 @@ jobs:
       matrix:
         environment: [staging, prod]
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
 
-      - uses: aws-actions/configure-aws-credentials@v4
+      - uses: aws-actions/configure-aws-credentials@v6
         with:
           role-to-assume: ${{ vars.AWS_PLAN_ROLE_ARN }}
           aws-region: ${{ env.AWS_REGION }}
           role-session-name: tf-plan-${{ matrix.environment }}-${{ github.run_id }}
 
-      - uses: hashicorp/setup-terraform@v3
+      - uses: hashicorp/setup-terraform@v4
         with:
           terraform_version: ${{ env.TF_VERSION }}
           terraform_wrapper: false
@@ -284,7 +294,7 @@ jobs:
       # aggregate, so retention is short. plan.json is not uploaded at all --
       # it is the most detailed artifact and has already served its purpose.
       - name: Upload plan
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: tfplan-${{ matrix.environment }}
           path: |
@@ -322,7 +332,7 @@ jobs:
     name: deploy staging
     runs-on: ubuntu-latest
     needs: [plan]
-    if: github.ref == 'refs/heads/main'
+    if: github.ref == 'refs/heads/main' && vars.AWS_APPLY_ROLE_ARN != ''
     # Shared with the plan job and the drift workflow for this environment.
     concurrency:
       group: tfstate-staging
@@ -334,15 +344,15 @@ jobs:
       contents: read
       id-token: write
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
 
-      - uses: aws-actions/configure-aws-credentials@v4
+      - uses: aws-actions/configure-aws-credentials@v6
         with:
           role-to-assume: ${{ vars.AWS_APPLY_ROLE_ARN }}
           aws-region: ${{ env.AWS_REGION }}
           role-session-name: tf-apply-staging-${{ github.run_id }}
 
-      - uses: hashicorp/setup-terraform@v3
+      - uses: hashicorp/setup-terraform@v4
         with:
           terraform_version: ${{ env.TF_VERSION }}
           terraform_wrapper: false
@@ -383,14 +393,14 @@ jobs:
     name: verify staging
     runs-on: ubuntu-latest
     needs: [deploy-staging]
-    if: github.ref == 'refs/heads/main'
+    if: github.ref == 'refs/heads/main' && vars.AWS_APPLY_ROLE_ARN != ''
     permissions:
       contents: read
       id-token: write
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
 
-      - uses: aws-actions/configure-aws-credentials@v4
+      - uses: aws-actions/configure-aws-credentials@v6
         with:
           role-to-assume: ${{ vars.AWS_PLAN_ROLE_ARN }}
           aws-region: ${{ env.AWS_REGION }}
@@ -505,15 +515,15 @@ jobs:
       contents: read
       id-token: write
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
 
-      - uses: aws-actions/configure-aws-credentials@v4
+      - uses: aws-actions/configure-aws-credentials@v6
         with:
           role-to-assume: ${{ vars.AWS_APPLY_ROLE_ARN }}
           aws-region: ${{ env.AWS_REGION }}
           role-session-name: tf-apply-prod-${{ github.run_id }}
 
-      - uses: hashicorp/setup-terraform@v3
+      - uses: hashicorp/setup-terraform@v4
         with:
           terraform_version: ${{ env.TF_VERSION }}
           terraform_wrapper: false
@@ -559,7 +569,7 @@ jobs:
       contents: read
       id-token: write
     steps:
-      - uses: aws-actions/configure-aws-credentials@v4
+      - uses: aws-actions/configure-aws-credentials@v6
         with:
           role-to-assume: ${{ vars.AWS_PLAN_ROLE_ARN }}
           aws-region: ${{ env.AWS_REGION }}

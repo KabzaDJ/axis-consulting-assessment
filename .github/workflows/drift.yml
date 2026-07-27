@@ -26,7 +26,7 @@ permissions:
   contents: read
 
 env:
-  TF_VERSION: "1.10.5"
+  TF_VERSION: "1.15.8"
   AWS_REGION: eu-west-1
 
 # false, not true. A manual dispatch landing on top of the scheduled run would
@@ -41,6 +41,7 @@ jobs:
   detect:
     name: drift (${{ matrix.environment }})
     runs-on: ubuntu-latest
+    if: vars.AWS_PLAN_ROLE_ARN != ''
     permissions:
       contents: read
       id-token: write
@@ -56,17 +57,17 @@ jobs:
       matrix:
         environment: [staging, prod]
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
 
       # The read-only plan role, not the apply role. A scheduled job that runs
       # unattended should not hold credentials that can change anything.
-      - uses: aws-actions/configure-aws-credentials@v4
+      - uses: aws-actions/configure-aws-credentials@v6
         with:
           role-to-assume: ${{ vars.AWS_PLAN_ROLE_ARN }}
           aws-region: ${{ env.AWS_REGION }}
           role-session-name: tf-drift-${{ matrix.environment }}-${{ github.run_id }}
 
-      - uses: hashicorp/setup-terraform@v3
+      - uses: hashicorp/setup-terraform@v4
         with:
           terraform_version: ${{ env.TF_VERSION }}
           terraform_wrapper: false
@@ -104,7 +105,7 @@ jobs:
 
       - name: Report
         if: steps.plan.outputs.exitcode == '2'
-        uses: actions/github-script@v7
+        uses: actions/github-script@v9
         env:
           ENVIRONMENT: ${{ matrix.environment }}
           SUMMARY: ${{ steps.plan.outputs.summary }}
@@ -173,7 +174,7 @@ jobs:
 
       - name: Close resolved drift issue
         if: steps.plan.outputs.exitcode == '0'
-        uses: actions/github-script@v7
+        uses: actions/github-script@v9
         env:
           ENVIRONMENT: ${{ matrix.environment }}
         with:
