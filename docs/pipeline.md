@@ -70,7 +70,7 @@ The two roles are deliberately asymmetric in what they accept:
 | Role | Accepted `sub` claims | Why |
 |---|---|---|
 | `terraform-ci-plan` | `repo:OWNER/REPO:pull_request`, `repo:OWNER/REPO:ref:refs/heads/main` | Any PR needs a plan. Read-only, so a wide trust is acceptable. |
-| `terraform-ci-apply` | `repo:OWNER/REPO:environment:staging`, `...:environment:prod` | **Environment, not branch.** GitHub only issues a token with an `environment:` claim *after* the environment's protection rules have been satisfied. |
+| `terraform-ci-apply` | `repo:OWNER/REPO:environment:staging`, `...:environment:preprod`, `...:environment:prod` | **Environment, not branch.** GitHub only issues a token with an `environment:` claim *after* the environment's protection rules have been satisfied. |
 
 That last row is the important design point. **The approval gate is enforced by
 IAM, not by workflow logic.** A workflow cannot skip the approval by removing a
@@ -124,6 +124,7 @@ only makes debugging harder by masking them in logs.
 | Environment | Required reviewers | Other settings |
 |---|---|---|
 | `staging` | none — deploys automatically | Deployment branches: `main` only |
+| `preprod` | none — deploys automatically after staging verifies | Deployment branches: `main` only. Runs `is_production = true`, so it is the stage that actually proves a release candidate. |
 | `prod-approval` | `@platform-engineers` | Prevent self-review: **on** |
 | `prod` | `@platform-leads` | Prevent self-review: **on**. Deployment branches: `main` only |
 
@@ -136,7 +137,7 @@ only makes debugging harder by masking them in logs.
 - Dismiss stale approvals on new commits
 - Require review from Code Owners (uses `.github/CODEOWNERS`)
 - Require status checks: `secret scan`, `format, validate, lint`,
-  `IaC security scan`, `plan (staging)`, `plan (prod)`
+  `IaC security scan`, `plan (staging)`, `plan (preprod)`, `plan (prod)`
 - Require branches to be up to date before merging
 - Do not allow bypassing the above (including for administrators)
 
@@ -171,13 +172,21 @@ Three separate human gates, using two different mechanisms:
   ┌─ merge to main ──────────────────────────────────────┐
   │  Branch protection: 2 approving reviews              │  gate 1 + 2
   │  + CODEOWNERS review for /bootstrap, /.github,       │  (2 people,
-  │    /environments/prod, /modules/platform             │   author excluded)
+  │    /environments/prod, /environments/preprod,        │   author excluded)
+  │    /modules/platform                                 │
   └──────────────────────────────────────────────────────┘
                           ↓
   ┌─ all checks must pass ───────────────────────────────┐
-  │  secret scan · fmt/validate/lint · Trivy · Checkov   │  no humans
-  │  · plan(staging) · plan(prod) · deploy staging       │
-  │  · verify staging                                    │
+  │  secret scan · fmt/validate/lint · terraform test    │  no humans
+  │  · Trivy · Checkov · plan(staging/preprod/prod)      │
+  │  · deploy staging · verify staging                   │
+  └──────────────────────────────────────────────────────┘
+                          ↓
+  ┌─ pre-production ─────────────────────────────────────┐
+  │  is_production = true: Multi-AZ, per-AZ NAT,         │  no humans
+  │  read-only filesystem, WAF in Block mode             │
+  │  verify: steady state · healthy targets ·            │
+  │          Multi-AZ asserted · no alarms firing        │
   └──────────────────────────────────────────────────────┘
                           ↓
   ┌─ environment: prod-approval ─────────────────────────┐
@@ -195,6 +204,14 @@ Three separate human gates, using two different mechanisms:
 
 Two sequential environment gates with **disjoint** reviewer teams is what turns
 "any one reviewer" into two genuinely independent approvals.
+
+**What makes the approval meaningful is the stage before it.** By the time a
+human is asked, the release candidate has already been deployed to a
+production-shaped environment and verified there — Multi-AZ confirmed by an
+explicit assertion, two tasks healthy, no alarms firing, WAF managed rules in
+Block rather than Count. Without pre-production the approvers would be signing
+off on a build only ever proven in a single-AZ staging environment running a
+different filesystem mode and a different WAF posture.
 
 **The failure mode to guard against:** one person who is a member of both
 `@platform-engineers` and `@platform-leads` can approve both gates, silently
@@ -293,7 +310,7 @@ Both, and the split is deliberate.
 
 | | Trigger | Gate |
 |---|---|---|
-| **CI** | every pull request | secret scan → static → IaC scan → plan both environments |
+| **CI** | every pull request | secret scan → static → IaC scan → plan all three environments |
 | **CD — staging** | merge to `main` | none. Deploys automatically, then verifies |
 | **CD — production** | same run, after staging verifies | two disjoint human approvals |
 
@@ -433,7 +450,7 @@ autoscaling grows a volume, a minor engine version is patched in the maintenance
 window.
 
 `.github/workflows/drift.yml` runs `terraform plan -detailed-exitcode` against
-both environments every weekday at 07:00 UTC, using the **read-only plan role** —
+all three environments every weekday at 07:00 UTC, using the **read-only plan role** —
 a scheduled unattended job should not hold credentials that can change anything.
 
 On drift it opens a GitHub issue with the plan output, and updates that same issue

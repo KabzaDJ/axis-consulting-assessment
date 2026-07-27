@@ -17,7 +17,7 @@ just created.
 
 ```bash
 cd bootstrap
-cp terraform.tfvars.example terraform.tfvars   # fill in account ID, bucket name, repo
+# edit terraform.tfvars: account ID, bucket name, GitHub repo
 
 terraform init
 terraform plan -out=tfplan

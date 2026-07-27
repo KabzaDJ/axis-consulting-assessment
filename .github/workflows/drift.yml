@@ -55,7 +55,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        environment: [staging, prod]
+        environment: [staging, preprod, prod]
     steps:
       - uses: actions/checkout@v5
 

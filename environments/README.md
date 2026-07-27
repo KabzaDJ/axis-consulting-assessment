@@ -6,8 +6,30 @@ and a single call to `modules/platform`.
 ```
 environments/
 ├── prod/       10.20.0.0/16   Multi-AZ, per-AZ NAT, on-demand Fargate
+├── preprod/    10.40.0.0/16   production-shaped: same guard rails, fewer tasks
 └── staging/    10.30.0.0/16   single-AZ, single NAT, mostly Spot
 ```
+
+## Why pre-production exists
+
+Staging is deliberately cheap, and that cheapness is what stops it validating
+production. Three open risks were all the same sentence — *"staging cannot test
+this because staging is cheaper"*:
+
+| Risk | Staging | Pre-production |
+|---|---|---|
+| RDS Multi-AZ failover untested | single-AZ | **Multi-AZ** — failover is exercisable with `reboot-db-instance --force-failover` |
+| Read-only root filesystem unvalidated | writable, so ECS Exec works | **read-only**, Exec off — matches production exactly |
+| WAF Block mode never exercised | Count | **Block** — ahead of production, so Block is proven before merchants meet it |
+
+Pre-production sets `is_production = true`, which engages the same plan-time guard
+rails production runs under. That is the most important line in
+`environments/preprod/main.tf`: an environment allowed to relax those is not a
+pre-production environment, it is a second staging that gives false confidence.
+
+Differences from production are limited to **quantity** — two tasks instead of
+three, 50 GB of storage instead of 100, shorter retention. Never **shape**,
+because a difference in shape is a difference this environment will not catch.
 
 ## Adding an environment
 

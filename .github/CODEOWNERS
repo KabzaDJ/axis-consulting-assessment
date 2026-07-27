@@ -35,6 +35,12 @@
 # Production configuration: sizing, thresholds, retention, alert routing.
 /environments/prod/         @KabzaDJ/platform-engineers @KabzaDJ/platform-leads
 
+# Pre-production is held to the same review bar as production, deliberately.
+# It runs with is_production = true and exists to validate the production
+# configuration, so relaxing something here silently removes a check that
+# production is relying on -- and it would be invisible in a production diff.
+/environments/preprod/      @KabzaDJ/platform-engineers @KabzaDJ/platform-leads
+
 # The production guard-rail preconditions live here. Weakening them should be
 # as hard as weakening the thing they protect.
 /modules/platform/          @KabzaDJ/platform-engineers @KabzaDJ/platform-leads

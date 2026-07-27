@@ -149,6 +149,7 @@ no route to the internet at all.
 │   └── observability/          Alarms, SNS routing, dashboard
 ├── environments/
 │   ├── prod/                   backend + provider + tfvars + one module call
+│   ├── preprod/                production-shaped: the gate that proves a release
 │   └── staging/                same code, smaller and cheaper
 ├── docs/
 │   ├── requirements-coverage.md Audit against the brief, with file references
@@ -236,7 +237,7 @@ your cloud account.
 
 ```bash
 cd bootstrap
-cp terraform.tfvars.example terraform.tfvars   # account ID, bucket name, repo
+# edit terraform.tfvars: account ID, bucket name, GitHub repo
 terraform init
 terraform apply
 ```
@@ -331,11 +332,36 @@ the two CI roles; the plan role additionally carries an explicit `Deny` on
 ## Environment separation
 
 **Implemented here:** directory per environment, separate state file, separate VPC
-with a non-overlapping CIDR, separate KMS keys, separate everything. Both
+with a non-overlapping CIDR, separate KMS keys, separate everything. All three
 environments call the same composition module; the only differences are in tfvars,
-and every difference in
-[`environments/staging/terraform.tfvars`](environments/staging/terraform.tfvars)
-is annotated with why.
+and every difference is annotated with why.
+
+| | `staging` | `preprod` | `prod` |
+|---|---|---|---|
+| CIDR | `10.30.0.0/16` | `10.40.0.0/16` | `10.20.0.0/16` |
+| `is_production` guard rails | off | **on** | on |
+| RDS | single-AZ, `db.t4g.small` | **Multi-AZ**, `db.m7g.large` | Multi-AZ, `db.m7g.large` |
+| NAT | single | per-AZ | per-AZ |
+| Interface endpoints | off | on | on |
+| Root filesystem | writable (ECS Exec on) | **read-only** (Exec off) | read-only (Exec off) |
+| WAF managed rules | Count | **Block** | Count → Block once proven |
+| Fargate | mostly Spot | on-demand | on-demand |
+| Promotion gate | automatic | automatic | two independent approvals |
+| ~Cost/month | ~$130 | ~$560 | ~$690 |
+
+**Why three, and why pre-production is expensive.** Staging is cheap so it can be
+noisy and disposable, and that cheapness is exactly what stops it validating
+production. Three risks in the original design were all the same sentence —
+*"staging cannot test this because staging is cheaper"*: Multi-AZ failover, the
+read-only root filesystem, and WAF in Block mode. Pre-production runs
+`is_production = true` and tests all three before production sees them. A
+pre-production environment cheap enough to be free is a second staging.
+
+Pre-production runs WAF **ahead** of production, on purpose: staging collects
+false positives in Count, pre-production runs Block and finds out what Block
+actually breaks, and production flips only once pre-production has run clean.
+Without that step, the first time managed rules block anything in anger is
+against a real merchant.
 
 **Production guard rails are enforced in code, not in review.**
 `modules/platform/main.tf` carries preconditions that fail the plan when
@@ -523,17 +549,17 @@ Indicative `eu-west-1` on-demand list prices, excluding data transfer and
 request-volume charges. **Verify with the AWS Pricing Calculator before
 budgeting** — these are estimates to show where the money goes, not a quote.
 
-| Component | Production | Staging |
-|---|---|---|
-| RDS PostgreSQL | ~$310 (`db.m7g.large` Multi-AZ + 100 GB gp3) | ~$30 (`db.t4g.small` single-AZ + 20 GB) |
-| Fargate tasks | ~$110 (3 × 1 vCPU / 2 GB) | ~$12 (2 × 0.5 vCPU / 1 GB, mostly Spot) |
-| NAT gateways | ~$66 (2, one per AZ) | ~$33 (1) |
-| Interface VPC endpoints | ~$112 (7 services × 2 AZs) | $0 (disabled) |
-| Application Load Balancer | ~$25 | ~$20 |
-| CloudWatch (logs, Insights, alarms) | ~$45 | ~$15 |
-| WAF | ~$11 | ~$11 |
-| KMS, Secrets Manager, S3 | ~$8 | ~$6 |
-| **Approximate total** | **~$690/month** | **~$130/month** |
+| Component | Production | Pre-production | Staging |
+|---|---|---|---|
+| RDS PostgreSQL | ~$310 (`db.m7g.large` Multi-AZ + 100 GB gp3) | ~$295 (same class, Multi-AZ, 50 GB) | ~$30 (`db.t4g.small` single-AZ + 20 GB) |
+| Fargate tasks | ~$110 (3 × 1 vCPU / 2 GB) | ~$73 (2 × 1 vCPU / 2 GB) | ~$12 (2 × 0.5 vCPU / 1 GB, mostly Spot) |
+| NAT gateways | ~$66 (2, one per AZ) | ~$66 (2, one per AZ) | ~$33 (1) |
+| Interface VPC endpoints | ~$112 (7 services × 2 AZs) | ~$112 (7 × 2 AZs) | $0 (disabled) |
+| Application Load Balancer | ~$25 | ~$22 | ~$20 |
+| CloudWatch (logs, Insights, alarms) | ~$45 | ~$25 | ~$15 |
+| WAF | ~$11 | ~$11 | ~$11 |
+| KMS, Secrets Manager, S3 | ~$8 | ~$7 | ~$6 |
+| **Approximate total** | **~$690/month** | **~$560/month** | **~$130/month** |
 
 **The three largest levers, in order:**
 
@@ -712,7 +738,7 @@ run**, not merely wired into CI:
 | Check | Result |
 |---|---|
 | `terraform fmt -check -recursive` | clean, 9 directories |
-| `terraform validate` | passes in bootstrap, all 6 modules, both environments |
+| `terraform validate` | passes in bootstrap, all 6 modules, all three environments |
 | Dependency graph | 134 nodes / 193 edges; topological sort completes — **acyclic** |
 | Tag coverage vs AWS provider schema | **81 of 81** taggable resources tagged |
 | gitleaks — full git history *and* working tree | clean |

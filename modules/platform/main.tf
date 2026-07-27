@@ -301,7 +301,7 @@ module "observability" {
   db_instance_memory_gb   = var.database.instance_memory_gb
   db_max_connections      = var.database.max_connections
 
-  nat_gateway_ids = values(module.network.nat_gateway_ids)
+  nat_gateways = module.network.nat_gateway_ids
 
   alb_5xx_error_rate_percent = var.alerting.alb_5xx_error_rate_percent
   alb_p95_latency_seconds    = var.alerting.alb_p95_latency_seconds

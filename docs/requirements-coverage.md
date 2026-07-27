@@ -138,4 +138,4 @@ confidence, and it is worth being precise about what it does and does not cover.
 
 I would expect a first real `plan` to surface two or three of these. That is the
 "normal environment adjustments" the brief anticipates, and it is the reason the
-CI pipeline plans against both environments on every pull request.
+CI pipeline plans against all three environments on every pull request.

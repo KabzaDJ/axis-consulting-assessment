@@ -411,10 +411,13 @@ resource "aws_cloudwatch_metric_alarm" "db_connections_high" {
 # ---------------------------------------------------------------------------
 
 resource "aws_cloudwatch_metric_alarm" "nat_port_allocation_errors" {
-  for_each = toset(var.nat_gateway_ids)
+  # Keys are availability zone names (known at plan); values are gateway IDs
+  # (unknown until apply). That asymmetry is the whole point -- see the comment
+  # on var.nat_gateways.
+  for_each = var.nat_gateways
 
   alarm_name        = "${var.name_prefix}-nat-port-allocation-errors-${each.key}"
-  alarm_description = "NAT gateway ${each.key} failed to allocate a source port. Outbound connections to third parties will fail intermittently with no application-side explanation."
+  alarm_description = "The NAT gateway in ${each.key} failed to allocate a source port. Outbound connections to third parties will fail intermittently with no application-side explanation."
 
   namespace           = "AWS/NATGateway"
   metric_name         = "ErrorPortAllocation"
@@ -425,7 +428,7 @@ resource "aws_cloudwatch_metric_alarm" "nat_port_allocation_errors" {
   evaluation_periods  = 1
 
   dimensions = {
-    NatGatewayId = each.key
+    NatGatewayId = each.value
   }
 
   treat_missing_data = "notBreaching"

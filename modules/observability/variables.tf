@@ -97,10 +97,18 @@ variable "db_max_connections" {
   default     = 400
 }
 
-variable "nat_gateway_ids" {
-  description = "NAT gateway IDs to monitor for port exhaustion and dropped packets."
-  type        = list(string)
-  default     = []
+variable "nat_gateways" {
+  description = "NAT gateways to monitor for port exhaustion, as a map of availability zone to gateway ID."
+  type        = map(string)
+  default     = {}
+
+  # Keyed by AZ rather than taking a list of IDs, and that is not cosmetic.
+  # for_each needs its KEYS to be known at plan time. NAT gateway IDs are
+  # created in the same apply, so a list of IDs is entirely unknown on a first
+  # run and Terraform fails with "the for_each value depends on resource
+  # attributes that cannot be determined until apply". Availability zone names
+  # come from a data source and are known during plan, so using them as keys
+  # makes the first apply work. The values may stay unknown -- only keys matter.
 }
 
 variable "application_log_group_name" {
